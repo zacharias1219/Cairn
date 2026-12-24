@@ -36,7 +36,7 @@ from cairn.knowledge.embed import embed
 from cairn.knowledge.store import search
 from cairn.llm.gateway import ModelCall, ModelGateway, ModelResult, ModelUnavailable
 from cairn.rules.engine import Decision, Rule, evaluate, load_active_rules
-from cairn.security.pii import Tokenizer, find_pii, mask_obj, mask_text
+from cairn.security.pii import Tokenizer, find_pii, mask_obj
 from cairn.supervisor import detectors
 from cairn.supervisor.supervisor import ReviewInput, review
 from cairn.tools import layer

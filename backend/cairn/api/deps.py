@@ -55,6 +55,9 @@ def role(minimum: str):
     return dep
 
 
+viewer, builder, admin = role("viewer"), role("builder"), role("admin")
+
+
 async def audit(conn: AsyncConnection, p: Principal, action: str, target: str | None = None,
                 detail: dict | None = None) -> None:
     await conn.execute("""

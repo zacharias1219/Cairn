@@ -16,7 +16,7 @@ import uuid
 
 from cairn.channels.message import ChannelInfo, CustomerRef, Message
 from cairn.channels.service import start_conversation
-from cairn.db.core import Jsonb, fetch_all, fetch_one, system_tx, tenant_tx
+from cairn.db.core import fetch_one, system_tx, tenant_tx
 from cairn.engine import approvals
 from cairn.engine.orchestrator import handle_message
 from cairn.memory.store import erase_customer, remember
@@ -171,8 +171,8 @@ async def generate(tid: uuid.UUID, n: int = 140, seed: int = 7) -> int:
 
 
 async def _pap_activity(tid: uuid.UUID) -> None:
-    import hashlib
     import base64
+    import hashlib
 
     for agent in ("agent://meta.ai/personal", "agent://reference.cairn.dev/pap-agent"):
         g = await pap.create_guest(tid, agent)

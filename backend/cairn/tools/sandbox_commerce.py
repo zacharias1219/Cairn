@@ -8,8 +8,8 @@ way a real payments API would.
 
 from __future__ import annotations
 
-import copy
 import contextvars
+import copy
 import datetime as dt
 import threading
 import uuid
