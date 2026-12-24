@@ -2,6 +2,8 @@
 const api = process.env.CAIRN_API_URL || "http://localhost:8000";
 
 const nextConfig = {
+  output: "standalone",
+  outputFileTracingRoot: import.meta.dirname,
   reactStrictMode: true,
   poweredByHeader: false,
   devIndicators: false,

@@ -1,0 +1,7 @@
+# Build context for backend/Dockerfile. Only what the image copies.
+*
+!backend/pyproject.toml
+!backend/uv.lock
+!backend/cairn
+!widget/dist
+**/__pycache__

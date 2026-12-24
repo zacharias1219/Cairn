@@ -60,3 +60,18 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build   # fails if the bundle exceeds 60 KB gzipped
+
+  compose:
+    name: Docker Compose starts and serves
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/gen-env.sh
+      - run: docker compose up --build --detach --wait --wait-timeout 180
+      - name: Smoke test through the console's origin
+        run: |
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:3000/login
+          curl -fsS http://localhost:3000/healthz
+          curl -fsS -o /dev/null http://localhost:3000/widget.js
+      - if: failure()
+        run: docker compose logs --tail 100

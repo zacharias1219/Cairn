@@ -26,7 +26,7 @@ services:
     environment:
       CAIRN_API_URL: http://api:8000
     ports: ["3000:3000"]
-    depends_on: [api]
+    depends_on: { api: { condition: service_healthy } }
 
 volumes:
   pgdata:
