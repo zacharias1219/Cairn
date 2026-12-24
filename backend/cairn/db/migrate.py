@@ -41,6 +41,8 @@ def migrate(admin_url: str | None = None, *, verbose: bool = True) -> list[str]:
     url = admin_url or s.admin_db_url
     applied: list[str] = []
     with psycopg.connect(url, autocommit=True) as conn:
+        # Replicas starting together take turns; the lock goes with the connection.
+        conn.execute("select pg_advisory_lock(hashtext('cairn.migrate'))")
         conn.execute(
             "create table if not exists schema_migrations "
             "(name text primary key, applied_at timestamptz not null default now())"

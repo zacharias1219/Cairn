@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
+import tempfile
 
 import psycopg
 import pytest
@@ -26,14 +28,22 @@ def _create_db() -> None:
             conn.execute(f'create database "{DB}"')
 
 
-@pytest.fixture(scope="session", autouse=True)
-async def database():
-    _create_db()
-    from cairn.db.core import close_pools, open_pools
+def _prepare_db() -> None:
     from cairn.db.migrate import migrate, reset
 
-    reset()
-    migrate(verbose=False)
+    # The app role is shared by every database on the server, so workers set it up in turn.
+    with open(os.path.join(tempfile.gettempdir(), "cairn-test-setup.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _create_db()
+        reset()
+        migrate(verbose=False)
+
+
+@pytest.fixture(scope="session", autouse=True)
+async def database():
+    from cairn.db.core import close_pools, open_pools
+
+    _prepare_db()
     await open_pools()
     yield
     await close_pools()
