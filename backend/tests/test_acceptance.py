@@ -9,6 +9,7 @@ import hashlib
 import json
 import uuid
 
+import psycopg
 import pytest
 
 from cairn.channels import email as email_channel
@@ -556,7 +557,7 @@ async def test_f16_another_tenants_credentials_read_zero_rows_from_every_table(a
         for t in tables:
             n = await fetch_one(conn, f"select count(*) as n from {t}")
             assert n["n"] == 0, f"{t}: rows visible without a tenant"
-    with pytest.raises(Exception):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
         async with tenant_tx(globex) as conn:
             await conn.execute("insert into knowledge_sources (tenant_id, title, owner, content) values (%s,'x','x','x')",
                                (acme,))

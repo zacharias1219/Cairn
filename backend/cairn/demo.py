@@ -147,7 +147,7 @@ async def generate(tid: uuid.UUID, n: int = 140, seed: int = 7) -> int:
         made += 1
 
     # Repeat contacts on the same issue inside the window make the first resolution non-billable.
-    for conv_id, email, script, when in resolved_for_repeat:
+    for _, email, script, when in resolved_for_repeat:
         sandbox_commerce.current.set(sandbox_commerce.CommerceSandbox())
         ref = CustomerRef(email=email, verified=True)
         c2, _ = await start_conversation(tid, "web", ref)
