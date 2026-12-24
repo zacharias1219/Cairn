@@ -29,7 +29,7 @@ jobs:
       - run: pip install -e "./backend[dev]"
       - name: Acceptance tests (one per PRD criterion)
         working-directory: backend
-        run: pytest -q
+        run: ruff check . && pytest -q -n 4 --dist loadfile
       - name: Release gates (F12) — a failing critical case blocks the merge
         working-directory: backend
         run: |
