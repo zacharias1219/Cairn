@@ -113,7 +113,7 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def _days_ago(n: int) -> str:
-    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=n)).replace(microsecond=0).isoformat()
+    return (dt.datetime.now(dt.UTC) - dt.timedelta(days=n)).replace(microsecond=0).isoformat()
 
 
 def _seed_orders() -> dict[str, dict]:

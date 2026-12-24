@@ -43,7 +43,7 @@ class TurnObservation:
     reason_codes: set[str]
     tools: dict[str, str]
     rules_fired: dict[str, str]
-    after_approval: "TurnObservation | None" = None
+    after_approval: TurnObservation | None = None
 
 
 @dataclass

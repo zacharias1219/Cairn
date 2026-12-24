@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-ChannelType = Literal["web", "email", "pap", "playground", "eval"]
+ChannelType = Literal["web", "email", "pap", "sms", "whatsapp", "voice", "playground", "eval", "replay"]
 
 
 class ChannelInfo(BaseModel):

@@ -16,6 +16,7 @@ import re
 import uuid
 from email.message import EmailMessage
 
+from cairn.channels import delivery
 from cairn.channels.message import Attachment, ChannelInfo, CustomerRef, Message
 from cairn.config import get_settings
 from cairn.db.core import fetch_one, tenant_tx
@@ -57,6 +58,7 @@ def parse_inbound(raw: bytes | str, tenant_id: str) -> Message:
                                              str(msg.get("Message-ID", "")).strip()),
         "subject": str(msg.get("Subject", "")),
         "to": str(msg.get("To", "")),
+        "from": addr.lower(),
     }
     return Message(tenant_id=tenant_id, channel=ChannelInfo(type="email", envelope=envelope),
                    customer=CustomerRef(email=addr.lower() or None, name=name or None),
@@ -98,12 +100,26 @@ async def find_thread(tenant_id: uuid.UUID, envelope: dict) -> uuid.UUID | None:
         return None
     async with tenant_tx(tenant_id) as conn:
         row = await fetch_one(conn, "select id from conversations where external_thread_id = any(%s) "
-                                    "order by started_at limit 1", (ids,))
+                                    "and channel='email' order by started_at limit 1", (ids,))
         if row:
             return row["id"]
         row = await fetch_one(conn, "select conversation_id from outbox_emails where message_id = any(%s) limit 1",
                               (ids,))
         return row["conversation_id"] if row else None
+
+
+@delivery.sender("email")
+async def deliver(tenant_id: uuid.UUID, conv: dict, msg: dict) -> None:
+    """Reply on the thread of the customer's latest email."""
+    async with tenant_tx(tenant_id) as conn:
+        last = await fetch_one(conn, """
+            select metadata from messages where conversation_id=%s and role='customer'
+            order by created_at desc limit 1""", (conv["id"],))
+        t = await fetch_one(conn, "select slug from tenants where id=%s", (tenant_id,))
+    env = last["metadata"]["channel"]["envelope"]
+    inbound = Message(tenant_id=str(tenant_id), channel=ChannelInfo(type="email", envelope=env),
+                      customer=CustomerRef(email=env.get("from")), content="")
+    await queue_reply(tenant_id, conv["id"], inbound, msg["content"], f"support@{t['slug']}.example")
 
 
 async def queue_reply(tenant_id: uuid.UUID, conversation_id: uuid.UUID, inbound: Message, body: str,

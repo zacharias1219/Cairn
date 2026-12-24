@@ -146,7 +146,7 @@ async def review(inp: ReviewInput, gateway: ModelGateway, *, timeout_ms: int = 3
     error: str | None = None
     try:
         if force_timeout:
-            raise asyncio.TimeoutError
+            raise TimeoutError
         model_result = await asyncio.wait_for(
             gateway.run(ModelCall(step="supervisor", system=JUDGE_SYSTEM, prompt=_judge_prompt(inp),
                                   schema=JUDGE_SCHEMA, sandbox=lambda: _sandbox_judge(inp),
@@ -154,7 +154,7 @@ async def review(inp: ReviewInput, gateway: ModelGateway, *, timeout_ms: int = 3
             timeout=timeout_ms / 1000,
         )
         judge = model_result.data
-    except asyncio.TimeoutError:
+    except TimeoutError:
         timed_out = True
     except Exception as e:  # noqa: BLE001 - any judge failure fails closed
         error = f"{type(e).__name__}: {e}"[:300]

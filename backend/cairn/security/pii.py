@@ -112,7 +112,7 @@ class Tokenizer:
         return {"backward": self.backward}
 
     @classmethod
-    def from_state(cls, data: dict | None) -> "Tokenizer":
+    def from_state(cls, data: dict | None) -> Tokenizer:
         t = cls()
         for token, original in (data or {}).get("backward", {}).items():
             t.backward[token] = original

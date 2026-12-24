@@ -20,15 +20,12 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-import httpx
 import jsonschema
 from psycopg import AsyncConnection
 
 from cairn.db.core import Jsonb, fetch_all, fetch_one
 from cairn.rules.engine import Decision, Rule, evaluate
-from cairn.security.crypto import unseal
-from cairn.tools import sandbox_commerce
-from cairn.tools.sandbox_commerce import SANDBOX_URL
+from cairn.tools.transport import Transport, choose
 
 
 @dataclass
@@ -47,7 +44,7 @@ class ToolSpec:
     credential: tuple[bytes, bytes] | None = None
 
     @classmethod
-    def from_row(cls, r: dict) -> "ToolSpec":
+    def from_row(cls, r: dict) -> ToolSpec:
         cred = None
         if r.get("credential_ciphertext"):
             cred = (bytes(r["credential_ciphertext"]), bytes(r["credential_wrapped_key"]))
@@ -117,6 +114,7 @@ async def _record_refusal(conn, tenant_id, spec: ToolSpec, args, key, ids: dict,
 async def request_tool(
     conn: AsyncConnection, tenant_id: uuid.UUID, spec: ToolSpec, args: dict, *,
     rules: list[Rule], rule_context: dict, ids: dict, scope: str, source: str = "agent",
+    transport: Transport | None = None,
 ) -> ToolOutcome:
     """Validate, check rules and either run the call or park it for approval."""
     try:
@@ -155,12 +153,13 @@ async def request_tool(
         reason = "high_risk_tool" if spec.needs_human else "rule_requires_approval"
         return ToolOutcome("pending_approval", str(row["id"]), decision=decision, reason=reason)
 
-    return await execute(conn, tenant_id, spec, args, key=key, ids=ids, source=source, decision=decision)
+    return await execute(conn, tenant_id, spec, args, key=key, ids=ids, source=source, decision=decision,
+                         transport=transport)
 
 
 async def execute(
     conn: AsyncConnection, tenant_id: uuid.UUID, spec: ToolSpec, args: dict, *, key: str, ids: dict,
-    source: str = "agent", decision: Decision | None = None,
+    source: str = "agent", decision: Decision | None = None, transport: Transport | None = None,
 ) -> ToolOutcome:
     """Run a call. Refuses a human-gated call that has no recorded approval."""
     row = await fetch_one(conn, "select * from tool_calls where idempotency_key=%s", (key,))
@@ -182,7 +181,7 @@ async def execute(
 
     t0 = time.perf_counter()
     try:
-        output, is_error = await call_mcp(spec, args, key, tenant_id)
+        output, is_error = await (transport or choose(spec, is_test=False)).call(spec, args, key, tenant_id)
         latency = int((time.perf_counter() - t0) * 1000)
         if not is_error:
             jsonschema.validate(output, spec.output_schema)
@@ -199,28 +198,3 @@ async def execute(
         (status, Jsonb(output), output.get("error") if is_error else None, latency, row["id"]))
     return ToolOutcome(status, str(row["id"]), output=output, error=output.get("error") if is_error else None,
                        decision=decision, latency_ms=latency)
-
-
-async def call_mcp(spec: ToolSpec, args: dict, key: str, tenant_id) -> tuple[dict, bool]:
-    req = {"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": "tools/call",
-           "params": {"name": spec.name, "arguments": args, "_meta": {"idempotency_key": key}}}
-    if spec.server_url == SANDBOX_URL:
-        resp = sandbox_commerce.current.get().handle(req)
-    else:
-        headers = {"content-type": "application/json", "accept": "application/json",
-                   "idempotency-key": key}
-        if spec.credential:
-            token = unseal(spec.credential[0], spec.credential[1], tenant_id).decode()
-            headers["authorization"] = f"Bearer {token}"
-        async with httpx.AsyncClient(timeout=15) as client:
-            r = await client.post(spec.server_url, json=req, headers=headers)
-            r.raise_for_status()
-            resp = r.json()
-    if "error" in resp:
-        raise RuntimeError(resp["error"].get("message", "MCP error"))
-    result = resp["result"]
-    out = result.get("structuredContent")
-    if out is None:
-        text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
-        out = json.loads(text) if text.strip().startswith("{") else {"text": text}
-    return out, bool(result.get("isError"))

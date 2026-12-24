@@ -80,7 +80,7 @@ async def seed_knowledge(tenant_id: uuid.UUID) -> None:
         for title, fname, kind, owner, age in KNOWLEDGE:
             await upsert_source(conn, tenant_id, title=title, content=_seed_text(fname), owner=owner, kind=kind,
                                 url=f"https://acme.example/help/{fname.removesuffix('.md')}",
-                                reviewed_at=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=age),
+                                reviewed_at=dt.datetime.now(dt.UTC) - dt.timedelta(days=age),
                                 review_interval_days=90)
 
 

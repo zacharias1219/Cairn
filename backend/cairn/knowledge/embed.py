@@ -44,7 +44,7 @@ class HashingEmbedder:
         feats: dict[str, float] = {}
         for t in toks:
             feats[t] = feats.get(t, 0.0) + 1.0
-        for a, b in zip(toks, toks[1:]):
+        for a, b in zip(toks, toks[1:], strict=False):
             k = a + " " + b
             feats[k] = feats.get(k, 0.0) + 0.6
         v = [0.0] * DIM

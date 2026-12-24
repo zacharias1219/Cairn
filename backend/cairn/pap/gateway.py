@@ -145,7 +145,7 @@ async def create_guest(tenant_id: uuid.UUID, identity: str) -> dict:
         row = await fetch_one(conn, """
             insert into pap_sessions (tenant_id, agent_identity, mode, scopes, token_hash, expires_at)
             values (%s,%s,'guest',%s,%s,%s) returning id, expires_at""",
-            (tenant_id, identity, ["read"], sha256(token), dt.datetime.now(dt.timezone.utc) + GUEST_TTL))
+            (tenant_id, identity, ["read"], sha256(token), dt.datetime.now(dt.UTC) + GUEST_TTL))
         await log_action(conn, tenant_id, row["id"], None, identity, "session.guest", "read", True, "created", {})
     return {"access_token": token, "token_type": "bearer", "mode": "guest", "scope": "read",
             "expires_at": row["expires_at"], "session_id": str(row["id"])}
@@ -165,7 +165,7 @@ async def authorize(tenant_id: uuid.UUID, identity: str, scope: str, redirect_ur
               consent, expires_at)
             values (%s,%s,'pending_consent',%s,%s,%s,%s,%s) returning id""",
             (tenant_id, identity, scopes, code_challenge, redirect_uri, Jsonb({"state": state, "requested": scopes}),
-             dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=15)))
+             dt.datetime.now(dt.UTC) + dt.timedelta(minutes=15)))
     return row["id"]
 
 
@@ -176,10 +176,10 @@ async def consent(tenant_id: uuid.UUID, session_id: uuid.UUID, *, customer_id: u
     granted = sorted(set(granted) & {"read", "write"}) or ["read"]
     async with tenant_tx(tenant_id) as conn:
         s = await fetch_one(conn, "select * from pap_sessions where id=%s and mode='pending_consent'", (session_id,))
-        if s is None or s["expires_at"] < dt.datetime.now(dt.timezone.utc):
+        if s is None or s["expires_at"] < dt.datetime.now(dt.UTC):
             raise PapError(400, "invalid_request", "consent request expired or not found")
         granted = [g for g in granted if g in s["scopes"]] or ["read"]
-        record = {**(s["consent"] or {}), "granted": granted, "granted_at": dt.datetime.now(dt.timezone.utc),
+        record = {**(s["consent"] or {}), "granted": granted, "granted_at": dt.datetime.now(dt.UTC),
                   "method": method}
         await conn.execute("""
             update pap_sessions set customer_id=%s, scopes=%s, consent=%s, code_hash=%s,
@@ -198,11 +198,11 @@ async def exchange(tenant_id: uuid.UUID, code: str, verifier: str, identity: str
     token = "pap_" + secrets.token_urlsafe(32)
     async with tenant_tx(tenant_id) as conn:
         s = await fetch_one(conn, "select * from pap_sessions where code_hash=%s", (sha256(code),))
-        if s is None or s["expires_at"] < dt.datetime.now(dt.timezone.utc) or s["agent_identity"] != identity:
+        if s is None or s["expires_at"] < dt.datetime.now(dt.UTC) or s["agent_identity"] != identity:
             raise PapError(400, "invalid_grant", "authorization code is invalid or expired")
         if _s256(verifier) != s["code_challenge"]:
             raise PapError(400, "invalid_grant", "PKCE verification failed")
-        exp = dt.datetime.now(dt.timezone.utc) + SIGNED_IN_TTL
+        exp = dt.datetime.now(dt.UTC) + SIGNED_IN_TTL
         await conn.execute("""
             update pap_sessions set mode='signed_in', token_hash=%s, code_hash=null, expires_at=%s where id=%s""",
             (sha256(token), exp, s["id"]))
@@ -217,7 +217,7 @@ async def session_from_token(tenant_id: uuid.UUID, token: str) -> Session:
         s = await fetch_one(conn, """
             select p.*, c.email as customer_email from pap_sessions p left join customers c on c.id = p.customer_id
             where p.token_hash=%s""", (sha256(token or ""),))
-        if s is None or s["revoked_at"] or s["expires_at"] < dt.datetime.now(dt.timezone.utc) or s["mode"] == "pending_consent":
+        if s is None or s["revoked_at"] or s["expires_at"] < dt.datetime.now(dt.UTC) or s["mode"] == "pending_consent":
             raise PapError(401, "invalid_token", "session token is invalid, expired or revoked")
         await check_agent(conn, tenant_id, s["agent_identity"])
     return Session(s["id"], tenant_id, s["agent_identity"], s["customer_id"], s["mode"], list(s["scopes"]),

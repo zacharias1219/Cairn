@@ -22,11 +22,13 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from psycopg import AsyncConnection
 
+from cairn.channels import delivery
 from cairn.channels.message import Message
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx, vec
 from cairn.engine import skills
@@ -41,6 +43,7 @@ from cairn.supervisor import detectors
 from cairn.supervisor.supervisor import ReviewInput, review
 from cairn.tools import layer
 from cairn.tools.layer import ToolSpec
+from cairn.tools.transport import Transport, choose
 
 Emit = Callable[[dict], Awaitable[None]]
 
@@ -83,9 +86,13 @@ class TurnContext:
     emit: Emit
     is_test: bool = False
     inject: dict = field(default_factory=dict)
+    transport_override: Transport | None = None  # replay answers tool calls from a recording
 
     def tx(self):
         return tenant_tx(self.tenant_id)
+
+    def transport(self, spec: ToolSpec) -> Transport:
+        return self.transport_override or choose(spec, is_test=self.is_test)
 
 
 @dataclass
@@ -552,7 +559,8 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
             async with ctx.tx() as conn:
                 out = await layer.request_tool(conn, ctx.tenant_id, spec, args, rules=ctx.rules, rule_context=rctx,
                                                ids=ids, scope=str(ctx.conversation_id),
-                                               source=state["untrusted_source"])
+                                               source=state["untrusted_source"],
+                                       transport=ctx.transport(spec))
             msg = " ".join(f.message for f in decision.firings if f.outcome == "block" and f.message)
             state["results"].append({"tool": spec.name, "args": args, "status": "refused", "call_id": out.call_id,
                                      "error": msg, "customer_message": msg})
@@ -568,7 +576,8 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
 
     async with ctx.tx() as conn:
         out = await layer.request_tool(conn, ctx.tenant_id, spec, args, rules=ctx.rules, rule_context=rctx, ids=ids,
-                                       scope=f"{ctx.conversation_id}:{ctx.turn_id}", source=state["untrusted_source"])
+                                       scope=f"{ctx.conversation_id}:{ctx.turn_id}", source=state["untrusted_source"],
+                                       transport=ctx.transport(spec))
     if out.decision:
         await _log_decision(ctx, state, out.decision, "tool_call", spec.name, {**rctx, "args": args})
     state["results"].append({"tool": spec.name, "args": args, "status": out.status, "call_id": out.call_id,
@@ -591,7 +600,8 @@ async def step_execute_pending(ctx: TurnContext, state: dict, trace: dict) -> st
     ids = {"conversation_id": ctx.conversation_id, "customer_id": state.get("customer_id"), "turn_id": ctx.turn_id}
     async with ctx.tx() as conn:
         out = await layer.request_tool(conn, ctx.tenant_id, spec, p["args"], rules=ctx.rules, rule_context=rctx,
-                                       ids=ids, scope=str(ctx.conversation_id), source=state["untrusted_source"])
+                                       ids=ids, scope=str(ctx.conversation_id), source=state["untrusted_source"],
+                                       transport=ctx.transport(spec))
     if out.decision:
         await _log_decision(ctx, state, out.decision, "tool_call", spec.name, {**rctx, "args": p["args"]})
     result = {"tool": spec.name, "args": p["args"], "status": out.status, "call_id": out.call_id,
@@ -621,7 +631,7 @@ async def step_execute_approved(ctx: TurnContext, state: dict, trace: dict) -> s
             ids = {"conversation_id": ctx.conversation_id, "customer_id": state.get("customer_id"),
                    "turn_id": ctx.turn_id}
             out = await layer.execute(conn, ctx.tenant_id, spec, call["input"], key=call["idempotency_key"], ids=ids,
-                                      decision=None)
+                                      decision=None, transport=ctx.transport(spec))
             result = {"tool": call["tool_name"], "args": call["input"], "status": out.status, "call_id": call_id,
                       "output": out.output, "error": out.error, "approver": call["approver_label"]}
         else:
@@ -800,6 +810,8 @@ async def _finish(ctx: TurnContext, state: dict, *, text: str, action: str, verd
             where id=%s""",
             (conv_status, Jsonb(cstate), state.get("intent"), state.get("intent"), _issue_key(state),
              ctx.conversation_id))
+        if not ctx.is_test and delivery.is_queued(state["channel"]):
+            await enqueue(conn, ctx.tenant_id, "deliver_reply", {"message_id": str(m["id"])})
     state["final"] = {"text": text, "action": action, "verdict": verdict, "status": status,
                       "citations": citations, "latency_ms": latency, "message_id": str(m["id"])}
     await ctx.emit({"type": "reply", "text": text, "action": action, "verdict": verdict, "citations": citations,

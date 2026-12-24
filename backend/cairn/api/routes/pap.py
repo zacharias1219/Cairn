@@ -250,7 +250,7 @@ small{{color:var(--muted);display:block;margin-top:14px;font-size:12px}}
 <p>An AI agent is asking to work with your {e(business)} account.</p>
 <div class="agent"><div class="dot"></div><div><b>{e(agent)}</b><br><span style="color:var(--muted);font-size:13px">Personal agent</span></div></div>
 <div class="scope"><input type="checkbox" checked disabled><div><b>Read</b><br><span style="color:var(--muted);font-size:13px">Ask questions, see your orders and membership</span></div></div>
-{f'<div class="scope"><input type="checkbox" name="allow_write" value="1" id="w"><label for="w" style="margin:0;color:var(--ink)"><b>Make changes</b><br><span style="color:var(--muted);font-size:13px">Refunds, cancellations and address changes you ask for. Larger refunds still need our team&#39;s approval.</span></label></div>' if write else ''}
+{'<div class="scope"><input type="checkbox" name="allow_write" value="1" id="w"><label for="w" style="margin:0;color:var(--ink)"><b>Make changes</b><br><span style="color:var(--muted);font-size:13px">Refunds, cancellations and address changes you ask for. Larger refunds still need our team&#39;s approval.</span></label></div>' if write else ''}
 {f'<div class="err">{e(error)}</div>' if error else ''}
 <label>Email on your account</label><input type="email" name="email" required autocomplete="email">
 <label>Any order number (to confirm it's you)</label><input type="text" name="order_id" required placeholder="A1234">

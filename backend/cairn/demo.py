@@ -34,7 +34,7 @@ FIRST = ["ava", "noah", "mia", "liam", "zoe", "ethan", "isla", "lucas", "aria", 
          "kai", "ivy", "theo", "lena", "milo", "june", "omar", "sofia", "jonah", "tess", "arjun", "hana"]
 VISITORS = [f"{n}.{s}@example.net" for n, s in zip(FIRST, ["park", "reyes", "fox", "ward", "cole", "nash", "grey",
             "bell", "shaw", "lane", "frost", "hale", "stone", "wren", "blake", "rowe", "hart", "vale", "moss",
-            "cruz", "beck", "pike", "rhodes", "rao", "sato"])]
+            "cruz", "beck", "pike", "rhodes", "rao", "sato"], strict=False)]
 
 POLICY_QS = [
     "Is shipping free?", "How long do I have to return something?", "How long does a refund take to show up?",
@@ -101,7 +101,7 @@ async def _backdate(tid, conv_id, when: dt.datetime) -> None:
 
 async def generate(tid: uuid.UUID, n: int = 140, seed: int = 7) -> int:
     rng = random.Random(seed)
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     weights = [s[0] for s in SCRIPTS]
     made = 0
     resolved_for_repeat: list[tuple] = []
@@ -121,7 +121,7 @@ async def generate(tid: uuid.UUID, n: int = 140, seed: int = 7) -> int:
         ref = CustomerRef(email=email, name=name, verified=True) if email and verified else None
         conv_id, _ = await start_conversation(tid, "web", ref)
         approval_res = None
-        for j, text in enumerate(script):
+        for _j, text in enumerate(script):
             inject = None
             if policy_turn and rng.random() < 0.18:
                 inject = {"drafts": [rng.choice(SEEDED_BAD)]}

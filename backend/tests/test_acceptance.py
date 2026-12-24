@@ -411,7 +411,7 @@ async def test_f9_outcomes_pending_then_repeat_contact_is_not_billable(acme, san
     c2 = await new_conversation(acme, email)
     await say(acme, c2, "Where is my order A1008? Still nothing", email)
     await close_conversation(acme, c2)
-    later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=80)
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(hours=80)
     await finalize_due(acme, now=later)
     f1 = await one(acme, "select * from outcomes where conversation_id=%s", (c1,))
     assert f1["status"] == "final" and not f1["billable"] and "repeat" in f1["nonbillable_reason"]

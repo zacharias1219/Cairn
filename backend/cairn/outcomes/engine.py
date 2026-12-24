@@ -68,7 +68,7 @@ async def close_conversation(tenant_id: uuid.UUID, conversation_id: uuid.UUID, r
         cfg, _ = await load_config(conn)
         window_h = int(cfg.get("outcomes", {}).get("recontact_window_hours", 72))
         typ, evidence = await _classify(conn, conv)
-        ended = conv["last_activity_at"] or dt.datetime.now(dt.timezone.utc)
+        ended = conv["last_activity_at"] or dt.datetime.now(dt.UTC)
         await conn.execute("update conversations set ended_at=coalesce(ended_at, %s), end_reason=%s, "
                            "status = case when status='escalated' then status else 'closed' end where id=%s",
                            (ended, reason, conversation_id))
@@ -83,7 +83,7 @@ async def close_conversation(tenant_id: uuid.UUID, conversation_id: uuid.UUID, r
 
 async def finalize_due(tenant_id: uuid.UUID, now: dt.datetime | None = None) -> int:
     """Finalize every pending outcome whose re-contact window has closed."""
-    now = now or dt.datetime.now(dt.timezone.utc)
+    now = now or dt.datetime.now(dt.UTC)
     n = 0
     async with tenant_tx(tenant_id) as conn:
         tenant = await fetch_one(conn, "select plan, settings from tenants where id=%s", (tenant_id,))
@@ -130,14 +130,3 @@ async def finalize_due(tenant_id: uuid.UUID, now: dt.datetime | None = None) -> 
                 (billable, amount, reason, Jsonb(o["evidence"]), now, o["id"]))
             n += 1
     return n
-
-
-async def close_idle(tenant_id: uuid.UUID, idle_minutes: int = 30) -> int:
-    async with tenant_tx(tenant_id) as conn:
-        rows = await fetch_all(conn, """
-            select id from conversations
-            where ended_at is null and status in ('active','escalated')
-              and last_activity_at < now() - make_interval(mins => %s)""", (idle_minutes,))
-    for r in rows:
-        await close_conversation(tenant_id, r["id"], "inactivity")
-    return len(rows)

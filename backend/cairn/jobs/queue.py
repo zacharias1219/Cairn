@@ -30,6 +30,14 @@ async def claim() -> dict | None:
             returning *""")
 
 
+async def reclaim_stale(minutes: int = 10) -> int:
+    """Put back jobs whose worker died mid-run."""
+    async with system_tx() as conn:
+        cur = await conn.execute("update jobs set status='queued', locked_at=null where status='running' "
+                                 "and locked_at < now() - make_interval(mins => %s)", (minutes,))
+        return cur.rowcount
+
+
 async def complete(job_id: int) -> None:
     async with system_tx() as conn:
         await conn.execute("update jobs set status='done' where id=%s", (job_id,))

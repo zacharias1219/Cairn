@@ -36,7 +36,7 @@ class Rule:
         return self.event == event and (self.tool is None or self.tool == tool)
 
     @classmethod
-    def from_row(cls, r: dict) -> "Rule":
+    def from_row(cls, r: dict) -> Rule:
         return cls(
             rule_key=r["rule_key"], version=r["version"], name=r["name"], event=r["event"],
             condition=r["condition"], outcome=r["outcome"], message=r.get("message") or "",

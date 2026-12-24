@@ -16,8 +16,9 @@ import datetime as dt
 import decimal
 import json
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any
 
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row

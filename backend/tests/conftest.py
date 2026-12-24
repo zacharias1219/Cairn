@@ -11,7 +11,8 @@ import pytest
 # (CI uses trust auth, so none are needed there).
 BASE = os.environ.get("CAIRN_TEST_PG", "postgresql://postgres@localhost:5432")
 APP_BASE = os.environ.get("CAIRN_TEST_APP_PG", "postgresql://cairn_app@localhost:5432")
-DB = os.environ.get("CAIRN_TEST_DB", "cairn_test")
+# pytest-xdist workers (pytest -n 4 --dist loadfile) each get their own database.
+DB = os.environ.get("CAIRN_TEST_DB", "cairn_test") + "_" + os.environ.get("PYTEST_XDIST_WORKER", "main")
 os.environ["CAIRN_ADMIN_DATABASE_URL"] = f"{BASE}/{DB}"
 os.environ["CAIRN_DATABASE_URL"] = f"{APP_BASE}/{DB}"
 os.environ["CAIRN_ENV"] = "test"

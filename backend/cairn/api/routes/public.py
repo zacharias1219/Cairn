@@ -86,7 +86,7 @@ async def chat_session(body: SessionBody):
             values (%s,%s,%s,%s,%s,%s)""",
             (tid, cid, cust, sha256(token), Jsonb({"verified": verified,
                                                    "name": body.customer.name if body.customer else None}),
-             dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=7)))
+             dt.datetime.now(dt.UTC) + dt.timedelta(days=7)))
     return {"session_token": token, "conversation_id": cid, "messages": [], "resumed": False, "status": "active",
             "verified": verified}
 
@@ -209,10 +209,8 @@ async def email_inbound(slug: str, request: Request):
         conv_id, _ = await start_conversation(tid, "email", msg.customer, subject=msg.channel.envelope.get("subject"),
                                               external_thread_id=msg.channel.envelope.get("thread_root"),
                                               verified=False)
-    res = await handle_message(msg, conv_id)
-    domain = slug + ".example"
-    out = await email_channel.queue_reply(tid, conv_id, msg, res.reply, f"support@{domain}")
-    return {"conversation_id": conv_id, "reply": res.reply, "action": res.action, "outbox": out}
+    res = await handle_message(msg, conv_id)  # the reply is queued for delivery with the turn
+    return {"conversation_id": conv_id, "reply": res.reply, "action": res.action}
 
 
 # ------------------------------------------------------- sandbox + demo

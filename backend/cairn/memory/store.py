@@ -109,7 +109,7 @@ async def export_customer(tenant_id: uuid.UUID, customer_id: uuid.UUID) -> dict:
         pap = await fetch_all(conn, "select agent_identity, mode, scopes, consent, created_at, revoked_at "
                                     "from pap_sessions where customer_id=%s", (customer_id,))
     return {
-        "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "exported_at": dt.datetime.now(dt.UTC).isoformat(),
         "customer": {k: cust[k] for k in ("id", "display_name", "email", "phone", "crm_id", "memory_consent",
                                           "created_at", "last_seen_at")},
         "conversations": convs, "memory": memory, "actions": actions, "signals": signals,
@@ -182,7 +182,7 @@ async def erase_customer(tenant_id: uuid.UUID, customer_id: uuid.UUID, requested
             req = await fetch_one(conn, "update erasure_requests set status='running' where id=%s returning *",
                                   (request_id,))
         counts = await _erase_in_tx(conn, customer_id)
-        now = dt.datetime.now(dt.timezone.utc)
+        now = dt.datetime.now(dt.UTC)
         receipt = {
             "request_id": str(req["id"]), "customer_id": str(customer_id), "requested_at": req["requested_at"],
             "completed_at": now, "counts": counts,

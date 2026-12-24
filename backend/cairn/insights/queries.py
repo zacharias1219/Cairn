@@ -124,7 +124,7 @@ order by n desc""",
 
 
 async def run(tenant_id: uuid.UUID, days: int = 30, keys: list[str] | None = None) -> dict:
-    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+    since = dt.datetime.now(dt.UTC) - dt.timedelta(days=days)
     out = {}
     async with tenant_tx(tenant_id) as conn:
         for key, q in QUERIES.items():
