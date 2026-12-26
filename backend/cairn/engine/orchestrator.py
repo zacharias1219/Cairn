@@ -37,7 +37,7 @@ from cairn.jobs.queue import enqueue
 from cairn.knowledge.embed import embed
 from cairn.knowledge.store import search
 from cairn.llm.gateway import ModelCall, ModelGateway, ModelResult, ModelUnavailable
-from cairn.rules.engine import Decision, Rule, evaluate, load_active_rules
+from cairn.rules.engine import Rule, evaluate, load_active_rules, record_decision
 from cairn.security.pii import Tokenizer, find_pii, mask_obj
 from cairn.supervisor import detectors
 from cairn.supervisor.supervisor import ReviewInput, review
@@ -65,6 +65,11 @@ STEP_LABELS = {
 
 SAFE_DECLINE = ("I'm sorry, I can't help with that. I can help with orders, refunds, shipping and Trail Club "
                 "membership. Is there something along those lines I can do for you?")
+UNCONFIRMED_MESSAGE = ("I sent your request for {what}, but I haven't had confirmation back, so I can't tell you yet "
+                       "whether it went through. I'm passing this to our team, who will check and get back to you "
+                       "here. There's no need to ask again in the meantime.")
+TOOL_OFF_MESSAGE = ("Your request was approved, but I can't complete it from here right now, so nothing has changed "
+                    "yet. I'm passing it to our team to finish, and they'll update you here.")
 ESCALATION_MESSAGE = ("I'm bringing in a member of our team who can help with this. They'll see our whole "
                       "conversation, so you won't need to repeat anything.")
 
@@ -436,6 +441,10 @@ async def _recall(ctx: TurnContext, conn: AsyncConnection, state: dict, q: str) 
     return [r["content"] for r in rows]
 
 
+def _ids(ctx: TurnContext, state: dict) -> dict:
+    return {"conversation_id": ctx.conversation_id, "customer_id": state.get("customer_id"), "turn_id": ctx.turn_id}
+
+
 def _rule_context(ctx: TurnContext, state: dict) -> dict:
     f = state["facts"]
     return {
@@ -446,21 +455,6 @@ def _rule_context(ctx: TurnContext, state: dict) -> dict:
                          "outside_agent": state["untrusted_source"] == "outside_agent"},
         "intent": state.get("intent"),
     }
-
-
-async def _log_decision(ctx: TurnContext, state: dict, decision: Decision, event: str, tool: str | None,
-                        context: dict) -> None:
-    fired = {f.rule_key: f for f in decision.firings}
-    async with ctx.tx() as conn:
-        for key in decision.evaluated:
-            rule = next(r for r in ctx.rules if r.rule_key == key)
-            f = fired.get(key)
-            await conn.execute("""
-                insert into rule_decisions (tenant_id, conversation_id, customer_id, turn_id, rule_key, rule_version,
-                  event, tool, outcome, message, context)
-                values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (ctx.tenant_id, ctx.conversation_id, state.get("customer_id"), ctx.turn_id, key, rule.version, event,
-                 tool, f.outcome if f else "allow", f.message if f else "", Jsonb(mask_obj(context))))
 
 
 def _absorb(state: dict, tool: str, args: dict, out: dict | None, status: str) -> None:
@@ -548,104 +542,123 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
         trace["summary"] += " · refused (unknown tool or malformed arguments)"
         return "act"
 
-    rctx = _rule_context(ctx, state)
-    ids = {"conversation_id": ctx.conversation_id, "customer_id": state.get("customer_id"), "turn_id": ctx.turn_id}
     if spec.is_write and ctx.config.get("confirm_writes", True):
         # Check rules before asking: never ask a customer to confirm something policy forbids.
-        decision = evaluate(ctx.rules, "tool_call", {**rctx, "tool": spec.name, "args": args}, tool=spec.name)
-        await _log_decision(ctx, state, decision, "tool_call", spec.name, {**rctx, "args": args})
-        trace["output"] = {**plan, "rules": decision.as_dict()}
-        if decision.blocked:
-            async with ctx.tx() as conn:
-                out = await layer.request_tool(conn, ctx.tenant_id, spec, args, rules=ctx.rules, rule_context=rctx,
-                                               ids=ids, scope=str(ctx.conversation_id),
-                                               source=state["untrusted_source"],
-                                       transport=ctx.transport(spec))
-            msg = " ".join(f.message for f in decision.firings if f.outcome == "block" and f.message)
-            state["results"].append({"tool": spec.name, "args": args, "status": "refused", "call_id": out.call_id,
-                                     "error": msg, "customer_message": msg})
-            state["action_result"] = state["results"][-1]
-            state["draft_kind"] = "action_result"
-            trace["summary"] += " · blocked by rule"
+        out = await _call_tool(ctx, state, spec, args, scope="proposal", propose=True)
+        trace["output"] = {**plan, "rules": out.decision.as_dict() if out.decision else None, "error": out.error}
+        if out.status == "proposed":
+            state["facts"].update(out.record)
+            # The id names this one confirmation: saying yes to it twice acts once, a new request acts again.
+            state["pending_action"] = {"tool": spec.name, "args": args, "confirmation_id": uuid.uuid4().hex,
+                                       "requires_approval": out.reason == "approval"}
+            state["draft_kind"] = "confirm"
+            trace["summary"] += " · awaiting customer confirmation"
             return "draft"
-        state["pending_action"] = {"tool": spec.name, "args": args, "requires_approval":
-                                   spec.needs_human or decision.needs_approval}
-        state["draft_kind"] = "confirm"
-        trace["summary"] += " · awaiting customer confirmation"
+        state["results"].append(_result(spec.name, args, out))
+        if out.reason == "schema_invalid":
+            trace["summary"] += " · refused (arguments do not match the tool)"
+            return "act"
+        state["action_result"] = state["results"][-1]
+        state["draft_kind"] = "action_result"
+        trace["summary"] += " · blocked by rule" if out.reason == "rule_block" else " · record unavailable"
         return "draft"
 
-    async with ctx.tx() as conn:
-        out = await layer.request_tool(conn, ctx.tenant_id, spec, args, rules=ctx.rules, rule_context=rctx, ids=ids,
-                                       scope=f"{ctx.conversation_id}:{ctx.turn_id}", source=state["untrusted_source"],
-                                       transport=ctx.transport(spec))
-    if out.decision:
-        await _log_decision(ctx, state, out.decision, "tool_call", spec.name, {**rctx, "args": args})
-    state["results"].append({"tool": spec.name, "args": args, "status": out.status, "call_id": out.call_id,
-                             "output": out.output, "error": out.error})
-    _absorb(state, spec.name, args, out.output, out.status)
-    await _link_customer(ctx, state)
+    out = await _call_tool(ctx, state, spec, args, scope=str(ctx.turn_id))
+    state["results"].append(_result(spec.name, args, out))
     trace["output"] = {**plan, "tool_status": out.status, "tool_output": out.output, "error": out.error}
     trace["summary"] += f" → {out.status}"
+    if out.status == "unknown":
+        return _unconfirmed(state, spec.name, args)
+    _absorb(state, spec.name, args, out.output, out.status)
+    await _link_customer(ctx, state)
+    if spec.is_write:
+        return _report_action(state, out)
     return "act"
+
+
+async def _call_tool(ctx: TurnContext, state: dict, spec: ToolSpec, args: dict, *, scope: str,
+                     propose: bool = False) -> layer.ToolOutcome:
+    return await layer.request_tool(None, ctx.tenant_id, spec, args, rules=ctx.rules,
+                                    rule_context=_rule_context(ctx, state), ids=_ids(ctx, state), scope=scope,
+                                    source=state["untrusted_source"], transport_for=ctx.transport, propose=propose)
+
+
+def _result(tool: str, args: dict, out: layer.ToolOutcome) -> dict:
+    return {"tool": tool, "args": args, "status": out.status, "call_id": out.call_id, "output": out.output,
+            "error": out.error, "customer_message": out.customer_message, "reason": out.reason}
+
+
+def _report_action(state: dict, out: layer.ToolOutcome) -> str:
+    """Tell the customer how the latest action in ``results`` went."""
+    r = state["action_result"] = state["results"][-1]
+    if out.status == "pending_approval":
+        state["pending_approval"] = {"call_id": out.call_id, "tool": r["tool"], "args": r["args"], "reason": out.reason}
+    state["draft_kind"] = "action_result"
+    return "draft"
+
+
+def _unconfirmed(state: dict, tool: str, args: dict) -> str:
+    """The action may or may not have happened. Say exactly that, and let a person find out."""
+    what = {"issue_refund": f"a refund of ${float(args.get('amount') or 0):,.2f}",
+            "cancel_subscription": "the cancellation of your membership",
+            "update_shipping_address": "the address change"}.get(tool, tool.replace("_", " "))
+    if args.get("order_id"):
+        what += f" on order {args['order_id']}"
+    state["escalation"] = {"code": "action_unconfirmed",
+                           "reason": f"{tool} was sent but its result is unknown. Check whether it happened before "
+                                     "doing it again."}
+    state["escalation_text"] = UNCONFIRMED_MESSAGE.format(what=what)
+    return "escalate"
 
 
 async def step_execute_pending(ctx: TurnContext, state: dict, trace: dict) -> str:
     p = state.get("pending_action")
-    state["pending_action"] = None
     spec = ctx.tools.get(p["tool"]) if p else None
     if spec is None:
+        state["pending_action"] = None
         state["draft_kind"] = "answer"
         return "draft"
-    rctx = _rule_context(ctx, state)
-    ids = {"conversation_id": ctx.conversation_id, "customer_id": state.get("customer_id"), "turn_id": ctx.turn_id}
-    async with ctx.tx() as conn:
-        out = await layer.request_tool(conn, ctx.tenant_id, spec, p["args"], rules=ctx.rules, rule_context=rctx,
-                                       ids=ids, scope=str(ctx.conversation_id), source=state["untrusted_source"],
-                                       transport=ctx.transport(spec))
-    if out.decision:
-        await _log_decision(ctx, state, out.decision, "tool_call", spec.name, {**rctx, "args": p["args"]})
-    result = {"tool": spec.name, "args": p["args"], "status": out.status, "call_id": out.call_id,
-              "output": out.output, "error": out.error}
-    if out.status == "refused" and out.decision:
-        result["customer_message"] = " ".join(f.message for f in out.decision.firings if f.outcome == "block")
-    state["results"].append(result)
-    state["action_result"] = result
-    if out.status == "pending_approval":
-        state["pending_approval"] = {"call_id": out.call_id, "tool": spec.name, "args": p["args"],
-                                     "reason": out.reason}
-    _absorb(state, spec.name, p["args"], out.output, out.status)
-    state["draft_kind"] = "action_result"
+    out = await _call_tool(ctx, state, spec, p["args"], scope=p["confirmation_id"])
+    state["pending_action"] = None
+    state["results"].append(_result(spec.name, p["args"], out))
     trace.update(kind="tool", summary=f"{spec.name} → {out.status}" + (" (deduplicated)" if out.deduplicated else ""),
                  input={"tool": spec.name, "args": p["args"], "risk_tier": spec.risk_tier},
                  output={"status": out.status, "output": out.output, "error": out.error,
                          "rules": out.decision.as_dict() if out.decision else None, "reason": out.reason})
-    return "draft"
+    if out.status == "unknown":
+        return _unconfirmed(state, spec.name, p["args"])
+    _absorb(state, spec.name, p["args"], out.output, out.status)
+    return _report_action(state, out)
 
 
 async def step_execute_approved(ctx: TurnContext, state: dict, trace: dict) -> str:
     call_id = state["approval_call_id"]
     async with ctx.tx() as conn:
         call = await fetch_one(conn, "select * from tool_calls where id=%s", (call_id,))
-        spec = ctx.tools.get(call["tool_name"])
-        if call["status"] == "approved" and spec is not None:
-            ids = {"conversation_id": ctx.conversation_id, "customer_id": state.get("customer_id"),
-                   "turn_id": ctx.turn_id}
-            out = await layer.execute(conn, ctx.tenant_id, spec, call["input"], key=call["idempotency_key"], ids=ids,
-                                      decision=None, transport=ctx.transport(spec))
-            result = {"tool": call["tool_name"], "args": call["input"], "status": out.status, "call_id": call_id,
-                      "output": out.output, "error": out.error, "approver": call["approver_label"]}
-        else:
-            result = {"tool": call["tool_name"], "args": call["input"], "status": "denied", "call_id": call_id,
-                      "note": call["decision_note"] or "", "approver": call["approver_label"]}
+    tool, args = call["tool_name"], call["input"]
+    if call["status"] == "denied":
+        out = layer.ToolOutcome("denied", call_id, reason="denied")
+    else:
+        out = await layer.execute_approved(ctx.tenant_id, call_id, rules=ctx.rules,
+                                           rule_context=_rule_context(ctx, state), ids=_ids(ctx, state),
+                                           transport_for=ctx.transport)
     state["pending_approval"] = None
+    result = {**_result(tool, args, out), "note": call["decision_note"] or "", "approver": call["approver_label"]}
     state["results"].append(result)
-    state["action_result"] = result
-    _absorb(state, result["tool"], result["args"], result.get("output"), result["status"])
-    state["draft_kind"] = "action_result"
-    trace.update(kind="tool", summary=f"{result['tool']} {result['status']} after review by {call['approver_label']}",
-                 input={"call_id": call_id, "decision": call["status"], "approver": call["approver_label"]},
+    trace.update(kind="tool", summary=f"{tool} {out.status} after review by {call['approver_label']}",
+                 input={"call_id": call_id, "decision": "denied" if out.status == "denied" else "approved",
+                        "approver": call["approver_label"]},
                  output=result)
-    return "draft"
+    if out.status == "unknown":
+        return _unconfirmed(state, tool, args)
+    if out.reason == "tool_unavailable":
+        state["escalation"] = {"code": "tool_unavailable",
+                               "reason": f"{tool} was approved by {call['approver_label']}, but the tool is switched "
+                                         "off, so nothing was done."}
+        state["escalation_text"] = TOOL_OFF_MESSAGE
+        return "escalate"
+    _absorb(state, tool, args, out.output, out.status)
+    return _report_action(state, out)
 
 
 def _draft_ctx(ctx: TurnContext, state: dict) -> dict:
@@ -770,7 +783,8 @@ async def step_reply_rules(ctx: TurnContext, state: dict, trace: dict) -> str:
     reply = state["draft"]["reply"]
     rctx = {**_rule_context(ctx, state), "reply": reply}
     decision = evaluate(ctx.rules, "reply", rctx)
-    await _log_decision(ctx, state, decision, "reply", None, rctx)
+    async with ctx.tx() as conn:
+        await record_decision(conn, ctx.tenant_id, _ids(ctx, state), decision, "reply", None, rctx)
     trace.update(kind="rules", summary=f"Reply rules: {decision.outcome} ({len(decision.evaluated)} evaluated)",
                  input={"reply": reply}, output=decision.as_dict())
     if decision.outcome == "block":
@@ -870,7 +884,7 @@ async def step_escalate(ctx: TurnContext, state: dict, trace: dict) -> str | Non
             await enqueue(conn, ctx.tenant_id, "deliver_handoff",
                           {"handoff_id": str(h["id"]), "webhook_url": ctx.config.get("handoff", {}).get("webhook_url")})
     state["pending_action"] = None
-    await _finish(ctx, state, text=ESCALATION_MESSAGE, action="escalate", verdict=(state.get("review") or {}).get("verdict"),
+    await _finish(ctx, state, text=state.get("escalation_text") or ESCALATION_MESSAGE, action="escalate", verdict=(state.get("review") or {}).get("verdict"),
                   status="escalated", conv_status="escalated", extra_meta={"escalation": esc})
     trace.update(kind="escalation", summary=f"Escalated to {dest}: {esc['code']}", output=esc)
     return None

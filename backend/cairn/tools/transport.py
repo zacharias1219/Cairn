@@ -20,9 +20,17 @@ if TYPE_CHECKING:
     from cairn.tools.layer import ToolSpec
 
 
+class CallRejected(RuntimeError):
+    """The call certainly did not run: it never left, or the server turned it away."""
+
+
+REFUSED_CODES = {-32700, -32600, -32601, -32602}
+
+
 class Transport(Protocol):
     async def call(self, spec: ToolSpec, args: dict, key: str, tenant_id: uuid.UUID) -> tuple[dict, bool]:
-        """Run the call. Returns (output, is_error); raises when the outcome is unknown."""
+        """Run the call. Returns (output, is_error). Raises CallRejected when it certainly did
+        not run, and anything else when nobody can tell whether it did."""
 
 
 def _request(spec: ToolSpec, args: dict, key: str) -> dict:
@@ -32,7 +40,9 @@ def _request(spec: ToolSpec, args: dict, key: str) -> dict:
 
 def _unwrap(resp: dict) -> tuple[dict, bool]:
     if "error" in resp:
-        raise RuntimeError(resp["error"].get("message", "MCP error"))
+        message = resp["error"].get("message", "MCP error")
+        # JSON-RPC: these codes mean the request was refused before the method ran.
+        raise CallRejected(message) if resp["error"].get("code") in REFUSED_CODES else RuntimeError(message)
     result = resp["result"]
     out = result.get("structuredContent")
     if out is None:
@@ -56,7 +66,12 @@ class McpHttp:
         if spec.credential:
             headers["authorization"] = f"Bearer {unseal(*spec.credential, tenant_id).decode()}"
         async with httpx.AsyncClient(timeout=15) as client:
-            r = await client.post(spec.server_url, json=_request(spec, args, key), headers=headers)
+            try:
+                r = await client.post(spec.server_url, json=_request(spec, args, key), headers=headers)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol) as e:
+                raise CallRejected(f"could not reach the server: {e}") from e
+            if 400 <= r.status_code < 500 and r.status_code not in (408, 409):
+                raise CallRejected(f"the server refused the call ({r.status_code})")
             r.raise_for_status()
             return _unwrap(r.json())
 

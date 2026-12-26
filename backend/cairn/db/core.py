@@ -79,6 +79,9 @@ async def open_pools(min_size: int = 1, max_size: int = 10) -> None:
 
 async def close_pools() -> None:
     global _app_pool, _system_pool
+    from cairn.db import locks
+
+    await locks.close()
     for p in (_app_pool, _system_pool):
         if p is not None:
             await p.close()
