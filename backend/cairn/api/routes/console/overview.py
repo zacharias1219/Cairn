@@ -11,7 +11,8 @@ from cairn.insights.queries import run as run_insights
 
 router = APIRouter()
 LIVE_NAMES = {"active": "active_conversations", "today": "conversations_today", "approvals": "waiting_approvals",
-              "stale_sources": "stale_sources", "pending_outcomes": "pending_outcomes"}
+              "stale_sources": "stale_sources", "pending_outcomes": "pending_outcomes",
+              "alerts": "open_alerts", "reviews": "reviews_to_do"}
 
 @router.get("/overview")
 async def overview(days: int = Query(30, ge=1, le=3650), p: Principal = Depends(viewer)):

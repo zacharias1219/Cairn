@@ -146,3 +146,43 @@ create table article_drafts (
 );
 create index on article_drafts (tenant_id, status, created_at desc);
 select cairn_protect('article_drafts');
+
+-- ------------------------------------------------ checks in production (section 12)
+
+-- Conversations drawn at random for a person to read. The verdict outlives the conversation; it names nobody.
+create table review_samples (
+  id                      uuid primary key default gen_random_uuid(),
+  tenant_id               uuid not null references tenants(id) on delete cascade,
+  week                    date not null,   -- the Monday it starts on, UTC
+  conversation_id         uuid references conversations(id) on delete set null,
+  replies                 int not null,
+  hard_rule_violations    int check (hard_rule_violations between 0 and replies),
+  soft_policy_violations  int check (soft_policy_violations between 0 and replies),
+  note                    text,
+  approver_label          text,
+  reviewed_at             timestamptz,
+  created_at              timestamptz not null default now(),
+  unique (tenant_id, week, conversation_id),
+  check (reviewed_at is null or (hard_rule_violations is not null and soft_policy_violations is not null))
+);
+select cairn_protect('review_samples');
+
+create table alerts (
+  id               uuid primary key default gen_random_uuid(),
+  tenant_id        uuid not null references tenants(id) on delete cascade,
+  kind             text not null check (kind in ('intervention_spike','hard_rule_violation')),
+  key              text not null,     -- the type of intervention, or the conversation
+  observed         numeric not null,
+  expected         numeric not null,
+  delivery_status  text not null default 'queued',
+  attempts         int not null default 0,
+  error            text,
+  delivered_at     timestamptz,
+  approver_label   text,
+  acknowledged_at  timestamptz,
+  created_at       timestamptz not null default now()
+);
+create index on alerts (tenant_id, created_at desc);
+select cairn_protect('alerts');
+create index on conversations (tenant_id, is_test, last_activity_at);
+create index on turns (tenant_id, started_at);

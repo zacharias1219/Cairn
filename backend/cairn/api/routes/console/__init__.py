@@ -11,6 +11,7 @@ from cairn.api.routes.console import (
     customers,
     evals,
     knowledge,
+    monitoring,
     outcomes,
     overview,
     pap_admin,
@@ -21,5 +22,5 @@ from cairn.api.routes.console import (
 )
 
 router = APIRouter(prefix="/api")
-for _m in (auth, overview, conversations, audit, approvals, playground, config, rules, tools, knowledge, evals, customers, outcomes, pap_admin, settings):
+for _m in (auth, overview, conversations, audit, approvals, playground, config, rules, tools, knowledge, evals, customers, outcomes, monitoring, pap_admin, settings):
     router.include_router(_m.router)

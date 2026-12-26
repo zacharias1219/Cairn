@@ -164,6 +164,13 @@ where reviewed_at + make_interval(days => review_interval_days) < now()"""},
     "pending_outcomes": {
         "title": "Pending outcomes", "description": "Outcomes still inside their re-contact window.",
         "sql": "select count(*) as n from outcomes where status = 'pending' and not is_test"},
+    "open_alerts": {
+        "title": "Open alerts", "description": "Alerts nobody has acknowledged.",
+        "sql": "select count(*) as n from alerts where acknowledged_at is null"},
+    "reviews_to_do": {
+        "title": "Conversations to review", "description": "Conversations drawn for the latest weekly review and not read.",
+        "sql": """select count(*) as n from review_samples
+where reviewed_at is null and conversation_id is not null and week = (select max(week) from review_samples)"""},
 }
 
 
