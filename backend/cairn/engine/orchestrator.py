@@ -53,6 +53,7 @@ Emit = Callable[[dict], Awaitable[None]]
 ACT_INTENTS = {"order_status", "refund_request", "cancel_subscription", "change_address"}
 
 STEP_LABELS = {
+    "hold": "Passing your message to our team",
     "triage": "Understanding your request",
     "retrieve": "Checking our policies",
     "act": "Looking into your account",
@@ -66,6 +67,7 @@ STEP_LABELS = {
     "blocked": "Sending",
 }
 
+HOLD_MESSAGE = ("Thanks, I've added your message for our team. Someone has your conversation and will reply to you here.")
 SAFE_DECLINE = ("I'm sorry, I can't help with that. I can help with orders, refunds, shipping and Trail Club "
                 "membership. Is there something along those lines I can do for you?")
 UNCONFIRMED_MESSAGE = ("I sent your request for {what}, but I haven't had confirmation back, so I can't tell you yet "
@@ -188,7 +190,9 @@ async def handle_message(
                 "customer_id": str(conv["customer_id"]) if conv["customer_id"] else None,
                 "untrusted_source": "outside_agent" if msg.channel.type == "pap" else "customer",
                 "results": [], "attempts": 0, "verdicts": [], "act_iterations": 0,
-                "next": "triage",
+                "hold_notice": bool(cstate.get("hold_notice")),
+                # A person has this conversation: the message is kept for them and the AI says nothing more.
+                "next": "hold" if conv["status"] == "escalated" else "triage",
             }
             if msg.customer.verified and msg.customer.email:
                 state["facts"]["verified"] = True
@@ -228,6 +232,9 @@ async def _resume(tenant_id: uuid.UUID, turn_id: uuid.UUID | str, emit: Emit, in
         state["escalation"] = {"code": "interrupted", "reason": f"The turn stopped {MAX_RESUMES} times at step "
                                                                 f"{state['next']}"}
         state["next"] = "escalate"
+    elif conv["status"] == "escalated" and state.get("next") in ("triage", "retrieve", "act", "draft", "supervise") \
+            and not state.get("action_result"):
+        state["next"] = "hold"  # a person stepped in while this was stopped
     return await _run(ctx, state)
 
 
@@ -298,7 +305,7 @@ async def _run(ctx: TurnContext, state: dict) -> TurnResult:
     budget = float(limits.get("cost_budget_per_conversation_usd", 0.75))
     while state.get("next"):
         step = state["next"]
-        if step not in ("escalate", "respond", "blocked"):
+        if step not in ("hold", "escalate", "respond", "blocked"):
             if state["steps"] >= max_steps:
                 state["escalation"] = {"code": "step_limit", "reason": f"step limit of {max_steps} reached"}
                 step = "escalate"
@@ -858,31 +865,37 @@ async def _finish(ctx: TurnContext, state: dict, *, text: str, action: str, verd
             await _hand_off(conn, ctx, handoff)
         conv = await fetch_one(conn, "select customer_id from conversations where id=%s", (ctx.conversation_id,))
         cid = conv["customer_id"]
-        m = await fetch_one(conn, """
-            insert into messages (tenant_id, conversation_id, customer_id, turn_id, role, channel, content, metadata)
-            values (%s,%s,%s,%s,'agent',%s,%s,%s) returning id""",
-            (ctx.tenant_id, ctx.conversation_id, cid, ctx.turn_id, state["channel"], text,
-             Jsonb({"citations": citations, "verdict": verdict, "action": action, **(extra_meta or {})})))
+        message_id = None
+        if text:
+            m = await fetch_one(conn, """
+                insert into messages (tenant_id, conversation_id, customer_id, turn_id, role, channel, content, metadata)
+                values (%s,%s,%s,%s,'agent',%s,%s,%s) returning id""",
+                (ctx.tenant_id, ctx.conversation_id, cid, ctx.turn_id, state["channel"], text,
+                 Jsonb({"citations": citations, "verdict": verdict, "action": action, **(extra_meta or {})})))
+            message_id = str(m["id"])
         await conn.execute("""
             update turns set status=%s, reply_message_id=%s, final_action=%s, final_verdict=%s, latency_ms=%s,
-              completed_at=now() where id=%s""", (status, m["id"], action, verdict, latency, ctx.turn_id))
+              completed_at=now() where id=%s""", (status, message_id, action, verdict, latency, ctx.turn_id))
         cstate = {"facts": state["facts"], "pending_action": state.get("pending_action"),
                   "pending_approval": state.get("pending_approval"), "tok": state["tok"],
                   "cost_usd": state["cost_usd"], "last_intent": state.get("intent"),
+                  "hold_notice": state.get("hold_notice", False),
                   "awaiting": state.get("intent") if state.get("draft_kind") == "ask" and action == "reply" else None}
         await conn.execute("""
-            update conversations set status=%s, state=%s, last_activity_at=now(),
+            update conversations set state=%s, last_activity_at=now(),
+              status = case when status = 'escalated' then status else %s end,  -- only a person ends a handover
               intent=coalesce(case when %s in ('confirm_yes','confirm_no','thanks','greeting') then null else %s end, intent),
               issue_key=coalesce(%s, issue_key)
             where id=%s""",
-            (conv_status, Jsonb(cstate), state.get("intent"), state.get("intent"), _issue_key(state),
+            (Jsonb(cstate), conv_status, state.get("intent"), state.get("intent"), _issue_key(state),
              ctx.conversation_id))
-        if not ctx.is_test and delivery.is_queued(state["channel"]):
-            await enqueue(conn, ctx.tenant_id, "deliver_reply", {"message_id": str(m["id"])})
+        if message_id and not ctx.is_test and delivery.is_queued(state["channel"]):
+            await enqueue(conn, ctx.tenant_id, "deliver_reply", {"message_id": message_id})
     state["final"] = {"text": text, "action": action, "verdict": verdict, "status": status,
-                      "citations": citations, "latency_ms": latency, "message_id": str(m["id"])}
-    await ctx.emit({"type": "reply", "text": text, "action": action, "verdict": verdict, "citations": citations,
-                    "status": status, "message_id": str(m["id"]),
+                      "citations": citations, "latency_ms": latency, "message_id": message_id}
+    # 'reply.done' with no text ends the turn on the customer's screen without an empty bubble.
+    await ctx.emit({"type": "reply" if text else "reply.done", "text": text, "action": action, "verdict": verdict, "citations": citations,
+                    "status": status, "message_id": message_id,
                     "approval": state.get("pending_approval")})
 
 
@@ -946,7 +959,18 @@ async def step_escalate(ctx: TurnContext, state: dict, trace: dict) -> str | Non
     return None
 
 
+async def step_hold(ctx: TurnContext, state: dict, trace: dict) -> str | None:
+    """Keep the message for the person who has the conversation; tell the customer so, once."""
+    text = "" if state.get("hold_notice") else HOLD_MESSAGE
+    state["hold_notice"] = True
+    await _finish(ctx, state, text=text, action="held", verdict=None, status="completed", conv_status="escalated")
+    trace.update(kind="escalation", summary="A person has this conversation; the message was added for them",
+                 input={"message": state["message"]["content"]}, output={"reply": text})
+    return None
+
+
 STEPS: dict[str, Callable[[TurnContext, dict, dict], Awaitable[str | None]]] = {
+    "hold": step_hold,
     "triage": step_triage,
     "retrieve": step_retrieve,
     "act": step_act,

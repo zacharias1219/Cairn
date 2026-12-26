@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, StringConstraints
 
 from cairn.api.deps import Principal, audit, builder, viewer
 from cairn.db.core import fetch_all, fetch_one, tenant_tx
+from cairn.engine import handoff
 from cairn.jobs.queue import enqueue
 from cairn.outcomes.engine import close_conversation
 
@@ -87,6 +90,32 @@ async def close(cid: uuid.UUID, p: Principal = Depends(builder)):
         await enqueue(conn, p.tenant_id, "remember", {"conversation_id": str(cid)})
         await audit(conn, p, "conversation.close", f"conversation:{cid}")
     return o
+
+
+class HumanReply(BaseModel):
+    text: Annotated[str, StringConstraints(strip_whitespace=True)] = Field(min_length=1, max_length=8000)
+
+
+@router.post("/conversations/{cid}/reply")
+async def reply(cid: uuid.UUID, body: HumanReply, p: Principal = Depends(builder)):
+    """A person answers the customer. The AI stays out until the conversation is released."""
+    try:
+        return await handoff.human_reply(p.tenant_id, cid, body.text, p.label, actor_id=p.user_id)
+    except LookupError as e:
+        raise HTTPException(404, "conversation not found") from e
+    except handoff.HandoffError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@router.post("/conversations/{cid}/release")
+async def release(cid: uuid.UUID, p: Principal = Depends(builder)):
+    """Give an escalated conversation back to the AI."""
+    try:
+        return await handoff.release(p.tenant_id, cid, p.label, actor_id=p.user_id)
+    except LookupError as e:
+        raise HTTPException(404, "conversation not found") from e
+    except handoff.HandoffError as e:
+        raise HTTPException(409, str(e)) from e
 
 
 @router.get("/turns/{tid}")
