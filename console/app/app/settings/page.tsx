@@ -42,16 +42,7 @@ export default function Settings() {
   if (!data) return <LoadingRows />;
   const t = data.tenant;
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const snippet = `<script>
-  window.CairnSettings = {
-    key: "${t.widget_key}",
-    api: "${origin}",
-    // Optional: vouch for a signed-in customer (HMAC-SHA256 of their email
-    // with your identity secret, computed on your server).
-    customer: { email: user.email, name: user.name, signature: user.cairnSignature }
-  };
-</script>
-<script src="${origin}/widget.js" async></script>`;
+  const snippet = `<script async src="${origin}/widget.js" data-key="${t.widget_key}"></script>`;
 
   return (
     <>

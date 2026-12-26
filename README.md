@@ -99,6 +99,58 @@ Open `http://localhost:8000/demo/acme` for the storefront with the widget. Pick 
 verified flows (Maya: refunds under $100; Sam: a $249 refund that waits for approval; Jordan: Trail Club
 cancellation and a refund outside the 30-day window).
 
+## Add the chat
+
+One tag, before `</body>`:
+
+```html
+<script async src="https://cairn.example.com/widget.js" data-key="pk_your_key"></script>
+```
+
+For a signed-in customer, your server adds their signed identity to the same tag. The signature is a hex HMAC-SHA256
+of `<unix seconds>:<lowercase email>` with your identity secret (console, Settings; keep it on the server):
+
+```python
+import hashlib, hmac, html, time
+
+def cairn_tag(key, secret, email, name):
+    at = int(time.time())
+    sig = hmac.new(secret.encode(), f"{at}:{email.lower()}".encode(), hashlib.sha256).hexdigest()
+    return (f'<script async src="https://cairn.example.com/widget.js" data-key="{key}" data-email="{html.escape(email)}" '
+            f'data-name="{html.escape(name)}" data-issued-at="{at}" data-signature="{sig}"></script>')
+```
+
+To also vouch for your own customer number or a phone (`data-customer-id`, `data-phone`), sign
+`<unix seconds>:<email>:<customer id>:<phone>`, leaving an absent one empty. Cairn then keeps one record for that
+person across channels, and joins earlier records the signature proves are theirs. Settings decide which details
+identify a person, and which count most.
+
+A signature works for 12 hours, so render the tag per page view and never cache it for other people. An expired or wrong
+signature gives an anonymous chat. When a different person (or nobody) is signed in, the stored chat ends and a new one
+starts. Single-page apps can call `Cairn.identify({ email, name, issued_at, signature })` after sign-in and
+`Cairn.identify(null)` on sign-out.
+
+## Running it for a real company
+
+The demo company has published passwords, so it is never created when `CAIRN_ENV=production`. Set `CAIRN_SECRET_KEY`
+and `CAIRN_MASTER_KEY`, then:
+
+```bash
+cairn db migrate
+cairn tenant create "Northwind Tea" --slug northwind        # prints the widget key
+cairn user add ana@northwind.example --tenant northwind --name Ana --role admin    # asks for the password
+```
+
+- **Health:** `/healthz` answers while the process is alive; `/readyz` answers 200 once the database is reachable and
+  its migrations are current.
+- **Email:** set `CAIRN_SMTP_URL`, then the company's support address in the console. Ask for a DKIM key there and
+  publish the DNS record it shows. Point your mail provider's raw-message webhook at `/v1/email/inbound/<slug>` with an
+  API key (scope `email:inbound`) in the `X-Cairn-Key` header.
+- **Help desk:** hand-offs go to a webhook or to Zendesk (OAuth token). A webhook request carries
+  `X-Cairn-Signature: t=<unix seconds>,v1=<hex>`, the HMAC-SHA256 of `<t>.<raw body>` with the secret shown when you
+  set the address. Refuse an old `t`, and use `Idempotency-Key` to ignore repeats.
+- **One API instance:** rate limits and live chats are held in memory, so run one until they move to shared storage.
+
 ## How a turn works
 
 ```

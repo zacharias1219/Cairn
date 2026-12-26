@@ -75,7 +75,7 @@ async def conversation(cid: uuid.UUID, p: Principal = Depends(viewer)):
         turns = await fetch_all(conn, "select * from turns where conversation_id=%s order by seq", (cid,))
         trail = await trail_for(conn, [t["id"] for t in turns])
         outcome = await fetch_one(conn, "select * from outcomes where conversation_id=%s", (cid,))
-        handoffs = await fetch_all(conn, "select id, reason_code, reason, destination, delivery_status, created_at "
+        handoffs = await fetch_all(conn, "select id, reason_code, reason, destination, delivery_status, error, external_ref, created_at "
                                          "from handoffs where conversation_id=%s", (cid,))
         signals = await fetch_all(conn, "select kind, value, comment, created_at from customer_signals "
                                         "where conversation_id=%s", (cid,))

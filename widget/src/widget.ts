@@ -1,8 +1,10 @@
 /**
  * Cairn web chat widget (F1).
  *
- *   <script>window.CairnSettings = { key: "pk_…", api: "https://cairn.example" }</script>
- *   <script src="https://cairn.example/widget.js" async></script>
+ *   <script async src="https://cairn.example/widget.js" data-key="pk_…"></script>
+ *
+ * For a signed-in customer the store's server adds data-email, data-name,
+ * data-issued-at and data-signature to the same tag (README, "Add the chat").
  *
  * Framework-free, rendered in a Shadow DOM so the host page's CSS never leaks
  * in. Replies stream over a WebSocket after the supervisor has approved them,
@@ -11,12 +13,22 @@
 
 import { STYLES } from "./styles";
 
-type Settings = {
-  key: string;
-  api?: string;
-  customer?: { email: string; name?: string; signature: string } | null;
-  open?: boolean;
-};
+type Customer = { email: string; name?: string; customer_id?: string; phone?: string; issued_at: number; signature: string };
+type Settings = { key: string; api: string; customer: Customer | null; open: boolean };
+
+/** Everything the widget needs is on its own script tag. */
+function settings(tag: HTMLScriptElement | null): Settings | null {
+  const d = tag?.dataset;
+  if (!tag || !d?.key) return null;
+  return {
+    key: d.key,
+    api: (d.api || new URL(tag.src, location.href).origin).replace(/\/$/, ""),
+    customer: d.email && d.signature
+      ? { email: d.email, name: d.name, customer_id: d.customerId, phone: d.phone, issued_at: Number(d.issuedAt), signature: d.signature }
+      : null,
+    open: d.open === "true",
+  };
+}
 
 type Citation = { chunk_id: string; title: string; heading?: string | null };
 type Msg = { role: "customer" | "agent"; content: string; citations?: Citation[]; action?: string };
@@ -50,7 +62,6 @@ function store(k: string, v?: string | null): string | null {
 
 class CairnWidget {
   private s: Settings;
-  private api: string;
   private root: ShadowRoot;
   private panel!: HTMLDivElement;
   private list!: HTMLDivElement;
@@ -59,6 +70,8 @@ class CairnWidget {
   private status!: HTMLDivElement;
   private launcher!: HTMLButtonElement;
   private ws: WebSocket | null = null;
+  private ready = false;
+  private ended = false;
   private token: string | null = null;
   private streaming: { bubble: HTMLDivElement; text: string } | null = null;
   private busy = false;
@@ -67,7 +80,6 @@ class CairnWidget {
 
   constructor(s: Settings) {
     this.s = s;
-    this.api = (s.api || "").replace(/\/$/, "");
     const host = el("div");
     host.id = "cairn-widget";
     document.body.appendChild(host);
@@ -127,7 +139,7 @@ class CairnWidget {
 
   private async boot() {
     try {
-      const r = await fetch(`${this.api}/v1/widget/config?key=${encodeURIComponent(this.s.key)}`);
+      const r = await fetch(`${this.s.api}/v1/widget/config?key=${encodeURIComponent(this.s.key)}`);
       if (r.ok) Object.assign(this.config, await r.json());
     } catch { /* defaults are fine */ }
     (this.root.host as HTMLElement).style.setProperty("--cairn-accent", this.config.accent);
@@ -136,16 +148,38 @@ class CairnWidget {
     await this.session();
   }
 
+  /** For single-page stores: call after sign-in with a freshly signed identity, and with null on sign-out. */
+  async identify(customer: Customer | null) {
+    this.s.customer = customer;
+    this.drop();
+    await this.session();
+  }
+
+  private drop() {
+    if (this.ws) { this.ws.onclose = null; this.ws.close(); }
+    this.ws = null;
+    this.ready = false;
+    this.streaming = null;
+    this.idle();
+  }
+
+  private idle() {
+    this.busy = false;
+    this.sendBtn.disabled = false;
+  }
+
   private async session() {
-    const r = await fetch(`${this.api}/v1/chat/sessions`, {
+    const r = await fetch(`${this.s.api}/v1/chat/sessions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ key: this.s.key, session_token: store(this.storeKey), customer: this.s.customer || null }),
+      body: JSON.stringify({ key: this.s.key, session_token: store(this.storeKey), customer: this.s.customer }),
     });
     if (!r.ok) { this.setStatus("Chat is unavailable right now."); return; }
     const data = await r.json();
     this.token = data.session_token;
     store(this.storeKey, this.token);
+    this.ended = false;
+    this.setStatus("");
     this.list.innerHTML = "";
     if (!data.messages.length) {
       this.add({ role: "agent", content: this.config.greeting });
@@ -162,21 +196,27 @@ class CairnWidget {
 
   private connect() {
     if (!this.token) return;
-    const url = this.api.replace(/^http/, "ws") || location.origin.replace(/^http/, "ws");
-    const ws = new WebSocket(`${url}/v1/chat/ws?key=${encodeURIComponent(this.s.key)}&token=${encodeURIComponent(this.token)}`);
+    this.drop();
+    const ws = new WebSocket(`${this.s.api.replace(/^http/, "ws")}/v1/chat/ws`);
     this.ws = ws;
-    ws.onopen = () => { this.retries = 0; };
+    // The session token goes in the first frame: a URL would leave it in access logs.
+    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", key: this.s.key, token: this.token }));
     ws.onmessage = (ev) => this.onEvent(JSON.parse(ev.data));
     ws.onclose = (ev) => {
-      if (ev.code === 4401) { store(this.storeKey, null); this.session(); return; }
+      this.drop();
       if (ev.code === 4001) return; // erased
+      if (ev.code === 4401) store(this.storeKey, null);
       const wait = Math.min(15000, 500 * 2 ** this.retries++);
-      setTimeout(() => this.connect(), wait);
+      setTimeout(() => (ev.code === 4401 ? this.session() : this.connect()), wait);
     };
   }
 
   private onEvent(e: any) {
     switch (e.type) {
+      case "ready":
+        this.ready = true;
+        this.retries = 0;
+        break;
       case "status":
         if (e.step !== "respond") this.setStatus(e.label, true);
         break;
@@ -197,19 +237,19 @@ class CairnWidget {
         const b = this.streaming?.bubble;
         this.streaming = null;
         if (b) this.decorate(b, { role: "agent", content: e.text, citations: e.citations, action: e.action });
-        this.busy = false;
-        this.sendBtn.disabled = false;
+        this.idle();
         if (e.status === "awaiting_approval") this.setStatus("Waiting for our team to review your request…", true);
         else if (e.action === "escalate") this.setStatus("A teammate will pick this up here.");
         else this.setStatus("");
         break;
       }
       case "error":
-        this.busy = false;
-        this.sendBtn.disabled = false;
+        this.idle();
         this.setStatus(e.message);
         break;
       case "ended":
+        if (this.ended) break;
+        this.ended = true;
         this.add({ role: "agent", content: "Thanks for chatting. This conversation is closed." });
         this.rate();
         store(this.storeKey, null);
@@ -220,7 +260,7 @@ class CairnWidget {
   private send(text?: string) {
     const content = (text ?? this.input.value).trim();
     if (!content || this.busy) return;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) { this.setStatus("Reconnecting…", true); return; }
+    if (!this.ws || !this.ready) { this.setStatus("Reconnecting…", true); return; }
     this.root.querySelector(".chips")?.remove();
     this.add({ role: "customer", content });
     this.input.value = "";
@@ -286,7 +326,7 @@ class CairnWidget {
   }
 
   private end() {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: "end" }));
+    if (this.ready && !this.ended) this.ws?.send(JSON.stringify({ type: "end" }));
   }
 
   private setStatus(text: string, working = false) {
@@ -313,9 +353,12 @@ function escapeHtml(s: string) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
 }
 
+const tag = (document.currentScript || document.querySelector('script[src*="widget.js"][data-key]')) as HTMLScriptElement | null;
+
 function start() {
-  const s = (window as any).CairnSettings as Settings | undefined;
-  if (!s?.key || document.getElementById("cairn-widget")) return;
+  const s = settings(tag);
+  if (!s) { console.error("Cairn: the script tag needs a data-key attribute."); return; }
+  if (document.getElementById("cairn-widget")) return;
   (window as any).Cairn = new CairnWidget(s);
 }
 

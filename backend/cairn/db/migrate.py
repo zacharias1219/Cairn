@@ -8,12 +8,20 @@ import psycopg
 from psycopg import sql
 
 from cairn.config import get_settings
+from cairn.db.core import fetch_all, system_tx
 
 
 def _migration_files() -> list[tuple[str, str]]:
     pkg = resources.files("cairn.db") / "migrations"
     files = sorted(p for p in pkg.iterdir() if p.name.endswith(".sql"))
     return [(p.name, p.read_text()) for p in files]
+
+
+async def pending() -> list[str]:
+    """Migrations this build has that the database does not."""
+    async with system_tx() as conn:
+        rows = await fetch_all(conn, "select name from schema_migrations")
+    return sorted({name for name, _ in _migration_files()} - {r["name"] for r in rows})
 
 
 def ensure_app_role(conn: psycopg.Connection, password: str | None) -> None:

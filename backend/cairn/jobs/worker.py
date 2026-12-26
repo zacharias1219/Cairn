@@ -22,6 +22,7 @@ def load() -> None:
     import cairn.channels.delivery  # noqa: F401
     import cairn.channels.email  # noqa: F401
     import cairn.engine.recovery  # noqa: F401
+    import cairn.jobs.handoff  # noqa: F401
     import cairn.jobs.housekeeping  # noqa: F401
 
 

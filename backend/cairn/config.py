@@ -54,11 +54,20 @@ class Settings(BaseSettings):
     worker_poll_seconds: float = 1.0
 
     session_ttl_hours: int = 12
-    cookie_secure: bool = False
+    cookie_secure: bool = False  # always on in production
 
-    dkim_selector: str = "cairn"
-    dkim_private_key_path: str | None = None
+    # Let `cairn seed --if-enabled` (container start) create the demo company and its sample logins.
+    seed_demo: bool = False
+
+    # Internal hosts that webhooks and tool servers may use (comma separated). Others must be public https.
+    outbound_allow_hosts: str = ""
+
+    # smtps://user:password@host or smtp://user:password@host:587 (STARTTLS required).
     smtp_url: str | None = None
+
+    @property
+    def secure_cookies(self) -> bool:
+        return self.cookie_secure or self.env == "production"
 
     # ------------------------------------------------------------ database
 

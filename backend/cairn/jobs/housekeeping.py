@@ -1,13 +1,11 @@
-"""Jobs that keep conversations, memory and handoffs moving."""
+"""Jobs that keep conversations and memory moving."""
 
 from __future__ import annotations
 
 import logging
 import uuid
 
-import httpx
-
-from cairn.db.core import fetch_all, fetch_one, tenant_tx
+from cairn.db.core import fetch_all, tenant_tx
 from cairn.jobs.registry import every, job
 from cairn.memory.store import erase_customer, remember
 from cairn.outcomes.engine import close_conversation, finalize_due
@@ -27,24 +25,6 @@ async def close(tenant_id: uuid.UUID, p: dict) -> None:
 async def erase(tenant_id: uuid.UUID, p: dict) -> None:
     await erase_customer(tenant_id, uuid.UUID(p["customer_id"]), p.get("requested_by", "system"),
                          uuid.UUID(p["request_id"]) if p.get("request_id") else None)
-
-
-@job("deliver_handoff")
-async def deliver_handoff(tenant_id: uuid.UUID, p: dict) -> None:
-    async with tenant_tx(tenant_id) as conn:
-        h = await fetch_one(conn, "select * from handoffs where id=%s", (p["handoff_id"],))
-    if not h:
-        return
-    status = "not configured"
-    if p.get("webhook_url"):
-        async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.post(p["webhook_url"], json={
-                "reason": h["reason"], "reason_code": h["reason_code"],
-                "conversation_id": str(h["conversation_id"]), "transcript": h["transcript"]})
-            r.raise_for_status()
-            status = "delivered"
-    async with tenant_tx(tenant_id) as conn:
-        await conn.execute("update handoffs set delivery_status=%s where id=%s", (status, h["id"]))
 
 
 @every(60)
