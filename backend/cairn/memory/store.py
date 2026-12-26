@@ -21,8 +21,10 @@ from psycopg import AsyncConnection
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx, vec
 from cairn.engine import skills
 from cairn.engine.config import load_config
+from cairn.engine.fence import untrusted
 from cairn.knowledge.embed import embed
 from cairn.llm.gateway import ModelCall, ModelGateway
+from cairn.security.pii import Tokenizer
 
 BACKUP_RETENTION_DAYS = 30
 
@@ -60,7 +62,8 @@ async def remember(tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> int:
         conv = await fetch_one(conn, "select * from conversations where id=%s", (conversation_id,))
         if not conv or not conv["customer_id"] or conv["is_test"]:
             return 0
-        cust = await fetch_one(conn, "select memory_consent from customers where id=%s", (conv["customer_id"],))
+        cust = await fetch_one(conn, "select memory_consent, display_name, email, phone from customers where id=%s",
+                               (conv["customer_id"],))
         cfg, _ = await load_config(conn)
         if not cust or not cust["memory_consent"] or not cfg.get("memory", {}).get("enabled", True):
             return 0
@@ -72,15 +75,19 @@ async def remember(tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> int:
                                       "where conversation_id=%s", (conversation_id,))
         outcome = await fetch_one(conn, "select type from outcomes where conversation_id=%s", (conversation_id,))
     facts = (conv["state"] or {}).get("facts", {})
+    # The model sees tokens; the memory keeps what they stand for.
+    tok = Tokenizer.from_state((conv["state"] or {}).get("tok"))
+    for kind, value in (("NAME", cust["display_name"]), ("EMAIL", cust["email"]), ("PHONE", cust["phone"])):
+        tok.know(kind, value)
     gw = ModelGateway(cfg.get("models"))
     res = await gw.run(ModelCall(
         step="summarize", system=skills.SUMMARY_SYSTEM,
-        prompt=f"<untrusted kind=\"transcript\">{[{'role': m['role'], 'content': m['content']} for m in msgs]}</untrusted>",
+        prompt=untrusted("transcript", tok.protect([dict(m) for m in msgs])),
         schema=skills.SUMMARY_SCHEMA,
         sandbox=lambda: skills.sandbox_summary(conv["intent"], facts, (outcome or {}).get("type", "open"),
                                                [dict(c) for c in calls]),
         max_tokens=1024))
-    items = [("summary", res.data["summary"])] + [("fact", f) for f in res.data["facts"]]
+    items = [("summary", tok.reveal(res.data["summary"]))] + [("fact", tok.reveal(f)) for f in res.data["facts"]]
     async with tenant_tx(tenant_id) as conn:
         for kind, content in items:
             await conn.execute("""

@@ -13,6 +13,7 @@ from cairn.db.core import fetch_all, fetch_one, tenant_tx
 from cairn.engine import handoff
 from cairn.jobs.queue import enqueue
 from cairn.outcomes.engine import close_conversation
+from cairn.security.pii import mask_obj
 
 router = APIRouter()
 
@@ -45,6 +46,7 @@ async def conversations(status: str | None = None, channel: str | None = None, o
 
 
 async def trail_for(conn, turn_ids: list) -> dict[str, dict]:
+    """Everything recorded about these turns, with personal data masked in the calls as it is in the steps."""
     traces = await fetch_all(conn, "select * from turn_traces where turn_id = any(%s) order by turn_id, seq", (turn_ids,))
     verdicts = await fetch_all(conn, "select * from supervisor_verdicts where turn_id = any(%s) order by created_at",
                                (turn_ids,))
@@ -52,6 +54,7 @@ async def trail_for(conn, turn_ids: list) -> dict[str, dict]:
     calls = await fetch_all(conn, "select id, turn_id, tool_name, risk_tier, input, output, status, idempotency_key, "
                                   "approver_label, decided_at, decision_note, error, latency_ms, created_at "
                                   "from tool_calls where turn_id = any(%s) order by created_at", (turn_ids,))
+    calls = [{**c, **mask_obj({k: c[k] for k in ("input", "output", "error", "decision_note")})} for c in calls]
     out: dict[str, dict] = {str(t): {"steps": [], "verdicts": [], "rules": [], "tool_calls": []} for t in turn_ids}
     for k, rows in (("steps", traces), ("verdicts", verdicts), ("rules", rules), ("tool_calls", calls)):
         for r in rows:

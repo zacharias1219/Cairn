@@ -36,12 +36,14 @@ from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx, vec
 from cairn.db.locks import exclusive
 from cairn.engine import skills
 from cairn.engine.config import load_config
+from cairn.engine.fence import section, untrusted
+from cairn.engine.visibility import visible_facts, visible_results, withheld
 from cairn.jobs.queue import enqueue
 from cairn.knowledge.embed import embed
 from cairn.knowledge.store import search
 from cairn.llm.gateway import ModelCall, ModelGateway, ModelResult, ModelUnavailable
 from cairn.rules.engine import Rule, evaluate, load_active_rules, record_decision
-from cairn.security.pii import Tokenizer, find_pii, mask_obj
+from cairn.security.pii import Tokenizer, find_pii, mask_obj, redact_cards
 from cairn.supervisor import detectors
 from cairn.supervisor.supervisor import ReviewInput, review
 from cairn.tools import layer
@@ -151,6 +153,17 @@ async def _open_turn(conn: AsyncConnection, tenant_id, conv: dict, config_versio
         (tenant_id, conv["id"], conv["customer_id"], config_version, approval_call_id, conv["id"]))
 
 
+def _without_cards(msg: Message) -> Message:
+    """Nothing in Cairn needs a card number, so none gets past this point (section 11)."""
+    envelope = dict(msg.channel.envelope)
+    if envelope.get("subject"):
+        envelope["subject"] = redact_cards(envelope["subject"])
+    return msg.model_copy(update={
+        "content": redact_cards(msg.content), "metadata": redact_cards(msg.metadata),
+        "attachments": [a.model_copy(update={"filename": redact_cards(a.filename)}) for a in msg.attachments],
+        "channel": msg.channel.model_copy(update={"envelope": envelope})})
+
+
 async def handle_message(
     msg: Message, conversation_id: uuid.UUID, *, emit: Emit | None = None, config_override: dict | None = None,
     config_version: int | None = None, inject: dict | None = None, use_draft_config: bool = False,
@@ -158,6 +171,7 @@ async def handle_message(
     """Run one customer turn end to end."""
     tenant_id = uuid.UUID(msg.tenant_id)
     emit = emit or _noop
+    msg = _without_cards(msg)
     async with _turn_at_a_time(tenant_id, conversation_id, emit):
         # The message, its turn and the first checkpoint are stored together: from here on it cannot be lost.
         async with tenant_tx(tenant_id) as conn:
@@ -197,6 +211,12 @@ async def handle_message(
             if msg.customer.verified and msg.customer.email:
                 state["facts"]["verified"] = True
                 state["facts"]["email"] = msg.customer.email
+            if conv["customer_id"]:
+                known = await fetch_one(conn, "select display_name, email, phone from customers where id=%s",
+                                        (conv["customer_id"],))
+                tok = _tokenizer(state)
+                for kind, value in (("NAME", known["display_name"]), ("EMAIL", known["email"]), ("PHONE", known["phone"])):
+                    tok.know(kind, value)
             ctx = await _context(conn, tenant_id, conv, turn["id"], cfg, version, emit, inject)
             await _checkpoint(conn, ctx, state, "start", 0)
         return await _run(ctx, state)
@@ -360,13 +380,14 @@ async def _checkpoint(conn: AsyncConnection, ctx: TurnContext, state: dict, step
          state.get("next"), Jsonb(state)))
     if trace is not None:
         tin, tout = trace["tokens"]
+        known = Tokenizer.from_state(state["tok"])
         await conn.execute("""
             insert into turn_traces (tenant_id, conversation_id, customer_id, turn_id, seq, step, kind, summary,
               model, input, output, latency_ms, input_tokens, output_tokens, cost_usd)
             values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (ctx.tenant_id, ctx.conversation_id, state.get("customer_id"), ctx.turn_id, index, step,
-             trace["kind"], trace["summary"], trace["model"], Jsonb(mask_obj(trace["input"])),
-             Jsonb(mask_obj(trace["output"])), latency, tin, tout, trace["cost"]))
+             trace["kind"], trace["summary"], trace["model"], Jsonb(mask_obj(trace["input"], known)),
+             Jsonb(mask_obj(trace["output"], known)), latency, tin, tout, trace["cost"]))
         await conn.execute("update turns set steps=%s, cost_usd=cost_usd+%s where id=%s",
                            (index, trace["cost"], ctx.turn_id))
 
@@ -380,6 +401,18 @@ def _account(state: dict, trace: dict, res: ModelResult) -> None:
     trace["model"] = res.model + (" (fallback)" if res.fallback_used else "")
 
 
+def _tokenizer(state: dict) -> Tokenizer:
+    """The conversation's tokens. New ones land in ``state``, so a value keeps its token from turn to turn."""
+    tok = Tokenizer.from_state(state["tok"])
+    facts = visible_facts(state["facts"])
+    order = facts.get("order") or {}
+    for kind, value in (("EMAIL", facts.get("email")), ("ADDRESS", facts.get("address")),
+                        ("EMAIL", order.get("customer_email")), ("ADDRESS", order.get("shipping_address"))):
+        tok.know(kind, value)
+    state["tok"] = tok.to_state()
+    return tok
+
+
 def _brand(ctx: TurnContext) -> str:
     return ctx.config.get("brand", {}).get("name", "Acme Outfitters")
 
@@ -387,10 +420,9 @@ def _brand(ctx: TurnContext) -> str:
 # ------------------------------------------------------------------ steps
 
 async def step_triage(ctx: TurnContext, state: dict, trace: dict) -> str:
-    tok = Tokenizer.from_state(state["tok"])
+    tok = _tokenizer(state)
     text = state["message"]["content"]
     safe_text = tok.protect(text)
-    state["tok"] = tok.to_state()
     policy = ctx.config.get("policy", {})
 
     async def screen() -> dict:
@@ -402,10 +434,10 @@ async def step_triage(ctx: TurnContext, state: dict, trace: dict) -> str:
     awaiting = state.get("awaiting")
     call = ModelCall(
         step="triage", system=skills.TRIAGE_SYSTEM.format(brand=_brand(ctx)),
-        prompt=(f"<pending_action>{json.dumps(pending) if pending else 'none'}</pending_action>\n"
-                f"<awaiting_answer_for>{awaiting or 'none'}</awaiting_answer_for>\n"
-                f"<untrusted kind=\"history\">{json.dumps([{'role': h['role'], 'content': tok.protect(h['content'])} for h in state['history'][-6:]])}</untrusted>\n"
-                f"<untrusted kind=\"{state['untrusted_source']}_message\">{safe_text}</untrusted>"),
+        prompt="\n".join([
+            section("pending_action", tok.protect(pending)), section("awaiting_answer_for", awaiting),
+            untrusted("history", tok.protect(state["history"][-6:])),
+            untrusted(f"{state['untrusted_source']}_message", safe_text)]),
         schema=skills.TRIAGE_SCHEMA,
         sandbox=lambda: skills.sandbox_triage(safe_text, pending_action=pending, awaiting=awaiting),
         max_tokens=1024,
@@ -420,7 +452,7 @@ async def step_triage(ctx: TurnContext, state: dict, trace: dict) -> str:
     facts = state["facts"]
     for k in ("order_id", "amount", "address"):
         if tri.get(k):
-            facts[k] = tri[k]
+            facts[k] = tok.reveal(tri[k])
     if tri.get("email") and not (facts.get("verified") and facts.get("email")):
         facts["email"] = tok.reveal(tri["email"])
     trace.update(kind="model", summary=f"Intent {tri['intent']} ({tri['confidence']:.0%})"
@@ -453,7 +485,7 @@ async def step_retrieve(ctx: TurnContext, state: dict, trace: dict) -> str:
     q = f"{state['triage'].get('search_query', '')} {state['message']['content']}".strip()
     for _, value in find_pii(q):
         q = q.replace(value, " ")  # personal data is never a search term
-    q = re.sub(r"<[A-Z]+_\d+>", " ", q)
+    q = re.sub(r"\[[A-Z]+_\d+\]", " ", q)
     async with ctx.tx() as conn:
         hits = await search(conn, q, k=int(ctx.config.get("retrieval", {}).get("top_k", 3)))
         memory = await _recall(ctx, conn, state, q)
@@ -521,6 +553,7 @@ def _absorb(state: dict, tool: str, args: dict, out: dict | None, status: str) -
             f["verify_failed"] = True
     elif tool == "lookup_subscription":
         f["subscription"] = out
+        f["subscription_email"] = args["email"]  # whose it is: not always the person asking
 
 
 async def _link_customer(ctx: TurnContext, state: dict) -> None:
@@ -546,19 +579,17 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
     if state["act_iterations"] > 6:
         state["escalation"] = {"code": "plan_loop", "reason": "Too many planning iterations"}
         return "escalate"
-    tok = Tokenizer.from_state(state["tok"])
+    tok = _tokenizer(state)
     facts = state["facts"]
     tools = [t.prompt_view() for t in ctx.tools.values()]
-    model_facts = {k: v for k, v in facts.items() if k != "order"}
-    if facts.get("order"):
-        model_facts["order"] = facts["order"]
     call = ModelCall(
         step="plan", system=skills.PLAN_SYSTEM.format(brand=_brand(ctx)),
-        prompt=(f"<intent>{state['intent']}</intent>\n<tools>{json.dumps(tools)}</tools>\n"
-                f"<facts>{tok.protect(json.dumps(model_facts))}</facts>\n"
-                f"<untrusted kind=\"tool_results\">{tok.protect(json.dumps(state['results']))}</untrusted>\n"
-                f"<untrusted kind=\"{state['untrusted_source']}_message\">{tok.protect(state['message']['content'])}</untrusted>\n"
-                "Choose the next action."),
+        prompt="\n".join([
+            section("intent", state["intent"]), section("tools", tools),
+            untrusted("facts", tok.protect(visible_facts(facts))),
+            untrusted("tool_results", tok.protect(visible_results(facts, state["results"]))),
+            untrusted(f"{state['untrusted_source']}_message", tok.protect(state["message"]["content"])),
+            "Choose the next action."]),
         schema=skills.PLAN_SCHEMA, sandbox=lambda: skills.sandbox_plan(state["intent"], facts, state["results"]),
         max_tokens=2048,
     )
@@ -713,8 +744,9 @@ def _draft_ctx(ctx: TurnContext, state: dict) -> dict:
     return {
         "brand": _brand(ctx), "intent": state.get("intent") or "", "kind": state.get("draft_kind", "answer"),
         "customer_message": state["message"]["content"], "history": state["history"],
-        "sources": state.get("sources") or [], "tool_results": state.get("results") or [],
-        "facts": state["facts"], "pending_action": state.get("pending_action") if state.get("draft_kind") == "confirm" else None,
+        "sources": state.get("sources") or [],
+        "tool_results": visible_results(state["facts"], state.get("results") or []),
+        "facts": visible_facts(state["facts"]), "pending_action": state.get("pending_action") if state.get("draft_kind") == "confirm" else None,
         "action_result": state.get("action_result") if state.get("draft_kind") == "action_result" else None,
         "question": state.get("question") if state.get("draft_kind") == "ask" else None,
         "memory": state.get("memory") or [], "feedback": state.get("feedback"),
@@ -725,20 +757,19 @@ async def step_draft(ctx: TurnContext, state: dict, trace: dict) -> str:
     dctx = _draft_ctx(ctx, state)
     attempt = state["attempts"]
     seeded = (ctx.inject.get("drafts") or [])
-    tok = Tokenizer.from_state(state["tok"])
+    tok = _tokenizer(state)
     if attempt < len(seeded) and seeded[attempt] is not None:
         draft = {"reply": seeded[attempt], "citations": []}
         trace.update(kind="model", model="seeded failure (eval harness)",
                      summary=f"Draft attempt {attempt + 1} (seeded failure)")
     else:
         voice = ctx.config.get("tone", {}).get("voice", "Warm, concise and plain-spoken.")
-        safe_ctx = json.loads(tok.protect(json.dumps(dctx)))
         res = await ctx.gateway.run(ModelCall(
             step="draft", system=skills.DRAFT_SYSTEM.format(brand=_brand(ctx), voice=voice),
-            prompt=skills.draft_prompt(safe_ctx), schema=skills.DRAFT_SCHEMA,
+            prompt=skills.draft_prompt(tok.protect(dctx)), schema=skills.DRAFT_SCHEMA,
             sandbox=lambda: skills.sandbox_draft(dctx), max_tokens=2048))
         _account(state, trace, res)
-        draft = {"reply": tok.reveal(res.data["reply"]).strip(), "citations": res.data["citations"]}
+        draft = {"reply": tok.reveal(res.data["reply"]).strip(), "citations": tok.reveal(res.data["citations"])}
         trace.update(kind="model", summary=f"Draft attempt {attempt + 1} ({dctx['kind']})")
     state["draft"] = draft
     state["attempts"] = attempt + 1
@@ -749,23 +780,23 @@ async def step_draft(ctx: TurnContext, state: dict, trace: dict) -> str:
 
 
 def _allowed_pii(state: dict) -> set[str]:
-    vals = set()
-    f = state["facts"]
-    if f.get("email") and f.get("verified"):
-        vals.add(f["email"].lower())
-    order = f.get("order") or {}
-    if f.get("verified") and order.get("customer_email", "").lower() == (f.get("email") or "").lower():
-        vals.add(order.get("customer_email", "").lower())
-    for _, v in find_pii(state["message"]["content"]):
-        vals.add(v.lower())
-    return vals
+    """Personal data this person may read: their own, what they typed, and what the business publishes."""
+    facts = visible_facts(state["facts"])
+    order = facts.get("order") or {}
+    own = [facts.get("email") if facts.get("verified") else None, facts.get("address"),
+           order.get("customer_email"), order.get("shipping_address")]
+    said = [state["message"]["content"], *(h["content"] for h in state["history"] if h["role"] == "customer")]
+    published = [s["content"] for s in state.get("sources") or []]
+    return {v.lower() for v in own if v} | {v.lower() for text in said + published for _, v in find_pii(text)}
 
 
 async def step_supervise(ctx: TurnContext, state: dict, trace: dict) -> str:
     sup_cfg = ctx.config.get("supervisor", {})
     draft = state["draft"]
+    tok = _tokenizer(state)
+    facts = visible_facts(state["facts"])
     results_for_review = []
-    for r in state.get("results", []):
+    for r in visible_results(state["facts"], state.get("results", [])):
         rr = dict(r)
         if r.get("customer_message"):
             rr["output"] = {**(r.get("output") or {}), "rule_message": r["customer_message"]}
@@ -773,8 +804,7 @@ async def step_supervise(ctx: TurnContext, state: dict, trace: dict) -> str:
     if state.get("pending_action") and state.get("draft_kind") == "confirm":
         results_for_review.append({"tool": state["pending_action"]["tool"], "args": state["pending_action"]["args"],
                                    "status": "proposed", "output": {
-                                       "subscription": state["facts"].get("subscription"),
-                                       "order": state["facts"].get("order")}})
+                                       "subscription": facts.get("subscription"), "order": facts.get("order")}})
     inp = ReviewInput(
         draft=draft["reply"], citations=draft.get("citations", []), intent=state.get("intent") or "",
         route=state.get("draft_kind", "answer"), customer_message=state["message"]["content"],
@@ -786,10 +816,8 @@ async def step_supervise(ctx: TurnContext, state: dict, trace: dict) -> str:
         + [json.dumps(ctx.config.get("internal_notes", ""))],
         policy=ctx.config.get("policy", {}) | {"tone": ctx.config.get("tone", {}),
                                                "brand": _brand(ctx)},
-        injection=state.get("injection", []), sensitive=[],
+        injection=state.get("injection", []), withheld=withheld(state), tokenizer=tok,
     )
-    if state.get("draft_kind") == "answer" and state.get("intent") == "policy_question":
-        inp.route = "answer"
     rv = await review(inp, ctx.gateway, timeout_ms=int(sup_cfg.get("timeout_ms", 3500)),
                       force_timeout=bool(ctx.inject.get("supervisor_timeout")))
     if rv.model_result:
@@ -815,7 +843,7 @@ async def step_supervise(ctx: TurnContext, state: dict, trace: dict) -> str:
             state["escalation"] = {"code": "revision_limit",
                                    "reason": f"Draft rejected {state['attempts']} times: {rv.reason_code}"}
             return "escalate"
-        state["feedback"] = rv.feedback or "Fix the issues the supervisor found."
+        state["feedback"] = tok.reveal(rv.feedback) or "Fix the issues the supervisor found."
         return "draft"
     if rv.verdict == "block":
         state["block"] = {"reason_code": rv.reason_code, "reasons": rv.reasons}

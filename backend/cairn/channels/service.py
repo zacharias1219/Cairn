@@ -8,6 +8,7 @@ from psycopg import AsyncConnection
 
 from cairn.channels.message import CustomerRef
 from cairn.db.core import Jsonb, fetch_one, tenant_tx
+from cairn.security.pii import redact_cards
 
 
 async def resolve_customer(conn: AsyncConnection, tenant_id: uuid.UUID, ref: CustomerRef | None) -> uuid.UUID | None:
@@ -52,5 +53,5 @@ async def start_conversation(
         row = await fetch_one(conn, """
             insert into conversations (tenant_id, customer_id, channel, is_test, subject, external_thread_id, state)
             values (%s,%s,%s,%s,%s,%s,%s) returning id""",
-            (tenant_id, cid, channel, is_test, subject, external_thread_id, Jsonb(state)))
+            (tenant_id, cid, channel, is_test, redact_cards(subject), external_thread_id, Jsonb(state)))
     return row["id"], cid

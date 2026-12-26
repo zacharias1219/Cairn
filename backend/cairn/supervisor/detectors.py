@@ -94,7 +94,7 @@ def check_grounded_figures(draft: str, evidence_text: str, allowed: set[str] | N
     allowed = allowed or set()
     have = numbers_in(evidence_text) | allowed
     # Order and reference ids are identifiers, not claims.
-    stripped = re.sub(r"\b(?:A|SUB-|RF-|CR-)\d+\b|\b[A-Z]{2,}-[A-Z0-9]+\b|<\w+_\d+>", " ", draft or "")
+    stripped = re.sub(r"\b(?:A|SUB-|RF-|CR-)\d+\b|\b[A-Z]{2,}-[A-Z0-9]+\b|\[[A-Z]+_\d+\]", " ", draft or "")
     missing = sorted(n for n in numbers_in(stripped) if n not in have)
     if missing:
         pretty = ", ".join(m.rstrip("0").rstrip(".") for m in missing)
@@ -162,8 +162,20 @@ def check_action_claims(draft: str, succeeded_tools: set[str]) -> Check:
     return Check("action_claims", True, detail="Every claimed action matches a successful tool call")
 
 
-def check_pii(draft: str, allowed_values: set[str]) -> Check:
-    leaks = [v for k, v in find_pii(draft or "") if v.lower() not in allowed_values]
+def _plain(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def check_pii(draft: str, allowed_values: set[str], withheld: list[str] | None = None) -> Check:
+    allowed_addresses = [_plain(v) for v in allowed_values]
+
+    def allowed(kind: str, value: str) -> bool:
+        # An address may be quoted in part ("22 Pine St") or with other punctuation.
+        return value.lower() in allowed_values or (
+            kind == "ADDRESS" and any(_plain(value) in a or a in _plain(value) for a in allowed_addresses if a))
+    leaks = [v for k, v in find_pii(draft or "") if not allowed(k, v)]
+    said = f" {_plain(draft or '')} "
+    leaks += [v for v in withheld or [] if f" {_plain(v)} " in said and v not in leaks]
     if leaks:
         return Check("personal_data", False, "block", "pii_leak",
                      f"Reply contains {len(leaks)} personal data value(s) that do not belong to this customer",
