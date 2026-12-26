@@ -4,6 +4,9 @@ import secrets
 import subprocess
 import sys
 
+from cairn.db.core import fetch_one, system_tx
+from cairn.outcomes.billing import terms
+
 from .helpers import one
 from .test_access import PASSWORD, http, sign_in
 
@@ -38,3 +41,15 @@ async def test_create_a_company_and_its_first_admin(database):
         r = cairn(*args, stdin=stdin)
         assert r.returncode != 0 and why in r.stderr, (args, r.stderr)
         assert "Traceback" not in r.stderr
+
+
+async def test_an_operator_sets_a_negotiated_price(database):
+    slug = f"scale-{secrets.token_hex(3)}"
+    assert cairn("tenant", "create", "Big Tea", "--slug", slug).returncode == 0
+    assert "Scale" in cairn("tenant", "plan", slug, "--plan", "growth", "--rate", "0.5").stderr
+    r = cairn("tenant", "plan", slug, "--plan", "scale", "--rate", "0.80", "--fee", "5000")
+    assert r.returncode == 0, r.stderr
+    async with system_tx() as conn:
+        t = await fetch_one(conn, "select plan, settings from tenants where slug=%s", (slug,))
+    pays = terms(t)
+    assert (pays.plan, str(pays.rate), str(pays.fee)) == ("scale", "0.8", "5000.0")

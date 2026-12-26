@@ -41,6 +41,8 @@ from cairn.jobs.queue import enqueue
 from cairn.knowledge.embed import embed
 from cairn.knowledge.store import search
 from cairn.llm.gateway import ModelCall, ModelGateway, ModelResult, ModelUnavailable
+from cairn.outcomes import issues
+from cairn.outcomes.engine import on_customer_message
 from cairn.rules.engine import Rule, evaluate, load_active_rules, record_decision
 from cairn.security.pii import Tokenizer, find_pii, mask_obj, redact_cards, without_pii
 from cairn.supervisor import detectors
@@ -190,6 +192,7 @@ async def handle_message(
             conv = await fetch_one(conn, "select * from conversations where id=%s for update", (conversation_id,))
             if conv is None:
                 raise LookupError("conversation not found")
+            await on_customer_message(conn, conv)
             cfg, version = (config_override, config_version or 0) if config_override else await load_config(
                 conn, draft=use_draft_config)
             turn = await _open_turn(conn, tenant_id, conv, version)
@@ -962,7 +965,8 @@ async def _finish(ctx: TurnContext, state: dict, *, text: str, action: str, verd
             message_id = str(m["id"])
         await conn.execute("""
             update turns set status=%s, reply_message_id=%s, final_action=%s, final_verdict=%s, latency_ms=%s,
-              completed_at=now() where id=%s""", (status, message_id, action, verdict, latency, ctx.turn_id))
+              intent=%s, issues=%s, completed_at=now() where id=%s""",
+            (status, message_id, action, verdict, latency, state.get("intent"), issues.of_turn(state), ctx.turn_id))
         cstate = {"facts": state["facts"], "pending_action": state.get("pending_action"),
                   "pending_approval": state.get("pending_approval"), "tok": state["tok"],
                   "cost_usd": state["cost_usd"], "conversation_steps": state.get("conversation_steps", 0),

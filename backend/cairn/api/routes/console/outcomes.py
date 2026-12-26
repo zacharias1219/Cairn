@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from cairn.api.deps import Principal, viewer
 from cairn.db.core import fetch_all, fetch_one, tenant_tx
-from cairn.outcomes.engine import PLAN_FEES, PLAN_RATES
+from cairn.outcomes.billing import statement
 
 router = APIRouter()
 
@@ -33,28 +34,7 @@ async def outcome(oid: uuid.UUID, p: Principal = Depends(viewer)):
 
 
 @router.get("/billing")
-async def billing(p: Principal = Depends(viewer)):
+async def billing(month: str | None = Query(None, pattern=r"^20\d\d-(0[1-9]|1[0-2])$"), p: Principal = Depends(viewer)):
+    """The statement for one month (YYYY-MM), this month by default."""
     async with tenant_tx(p.tenant_id) as conn:
-        t = await fetch_one(conn, "select plan, settings from tenants where id=%s", (p.tenant_id,))
-        month = await fetch_one(conn, """
-            select count(*) filter (where billable) as billable, coalesce(sum(amount_usd),0) as usage_usd,
-              count(*) filter (where status='final' and not billable) as free,
-              count(*) filter (where status='pending') as pending
-            from outcomes where not is_test and date_trunc('month', ended_at) = date_trunc('month', now())""")
-        reasons = await fetch_all(conn, """
-            select coalesce(nonbillable_reason, 'billable') as reason, count(*) as n from outcomes
-            where not is_test and status='final' and date_trunc('month', ended_at) = date_trunc('month', now())
-            group by 1 order by n desc""")
-    plan = t["plan"]
-    fee = PLAN_FEES.get(plan, 0)
-    return {"plan": plan, "platform_fee_usd": fee, "rate_per_resolution_usd": PLAN_RATES.get(plan),
-            "monthly_cap_usd": (t["settings"] or {}).get("monthly_cap_usd"), "month": month,
-            "estimated_invoice_usd": round(fee + float(month["usage_usd"]), 2), "nonbillable_reasons": reasons,
-            "rate_card": [
-                {"plan": "Pilot", "duration": "90 days", "platform_fee": 1000, "per_resolution": 1.25,
-                 "includes": "One workflow, one channel, one integration"},
-                {"plan": "Growth", "platform_fee": 2000, "per_resolution": 1.00,
-                 "includes": "Up to five workflows, chat and email, PAP gateway, three integrations"},
-                {"plan": "Scale", "platform_fee": None, "per_resolution": None,
-                 "includes": "SSO, data residency, support commitments"},
-            ]}
+        return await statement(conn, p.tenant_id, dt.date.fromisoformat(f"{month}-01") if month else None)

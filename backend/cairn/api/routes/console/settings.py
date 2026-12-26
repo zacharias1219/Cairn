@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from decimal import Decimal
 from typing import Annotated, Literal
 
 import httpx
@@ -33,7 +34,7 @@ async def settings(p: Principal = Depends(viewer)):
 
 class TenantSettings(BaseModel):
     retention_days: int | None = Field(default=None, ge=7, le=3650)
-    monthly_cap_usd: float | None = None
+    monthly_cap_usd: Decimal | None = Field(default=None, ge=0, le=10_000_000, decimal_places=2)  # null: no cap
     plan: str | None = Field(default=None, pattern="^(pilot|growth|scale)$")
     # Which details identify a customer, strongest first (cairn.channels.identity).
     identity_keys: list[Literal[IDENTITY_KEYS]] | None = None
@@ -49,12 +50,14 @@ class TenantSettings(BaseModel):
 @router.patch("/settings")
 async def settings_patch(body: TenantSettings, p: Principal = Depends(admin)):
     changes = body.model_dump(exclude_none=True)
+    if "monthly_cap_usd" in body.model_fields_set:
+        changes["monthly_cap_usd"] = body.monthly_cap_usd
     async with tenant_tx(p.tenant_id) as conn:
         if "plan" in changes:
             await conn.execute("update tenants set plan=%s where id=%s", (changes.pop("plan"), p.tenant_id))
         if changes:
             await conn.execute("update tenants set settings = settings || %s where id=%s", (Jsonb(changes), p.tenant_id))
-        await audit(conn, p, "settings.update", "tenant", body.model_dump(exclude_none=True))
+        await audit(conn, p, "settings.update", "tenant", body.model_dump(exclude_unset=True))
     return {"ok": True}
 
 

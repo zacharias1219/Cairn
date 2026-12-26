@@ -3,6 +3,8 @@
     cairn db migrate           apply migrations and grant the app role
     cairn tenant create NAME --slug SLUG
                                set up a real company
+    cairn tenant plan SLUG --plan scale --rate 0.80 --fee 5000
+                               change what a company pays; the rate and fee are for the Scale plan
     cairn user add EMAIL --tenant SLUG --name NAME --role admin|builder|viewer
                                add a person; the password is asked for, or read from stdin
     cairn seed                 provision the Acme Outfitters demo company (never in production)
@@ -20,6 +22,7 @@ import getpass
 import json
 import re
 import sys
+from decimal import Decimal
 
 from psycopg.errors import UniqueViolation
 
@@ -81,6 +84,21 @@ async def _create_tenant(name: str, slug: str, plan: str):
         return tid, (await fetch_one(conn, "select widget_key from tenants where id=%s", (tid,)))["widget_key"]
 
 
+async def _set_plan(slug: str, plan: str, rate: Decimal | None, fee: Decimal | None) -> None:
+    from cairn.db.core import Jsonb, tenant_tx
+
+    if plan != "scale" and (rate is not None or fee is not None):
+        raise SystemExit("only the Scale plan has a negotiated rate and fee")
+    if any(v is not None and v < 0 for v in (rate, fee)):
+        raise SystemExit("the rate and fee cannot be negative")
+    tid = await _tenant(slug)
+    agreed = {k: v for k, v in (("resolution_rate_usd", rate), ("platform_fee_usd", fee)) if v is not None}
+    async with tenant_tx(tid) as conn:
+        await conn.execute("update tenants set plan=%s, settings = settings || %s where id=%s", (plan, Jsonb(agreed), tid))
+        await conn.execute("insert into admin_audit (tenant_id, actor_label, action, target, detail) "
+                           "values (%s,'operator','tenant.plan','tenant',%s)", (tid, Jsonb({"plan": plan, **agreed})))
+
+
 async def _add_user(slug: str, email: str, name: str, role: str, password: str) -> None:
     from cairn.tenancy import add_user
 
@@ -109,10 +127,16 @@ def _main(argv: list[str] | None) -> None:
     seed = sub.add_parser("seed")
     seed.add_argument("--slug", default="acme")
     seed.add_argument("--if-enabled", action="store_true", help="do nothing unless CAIRN_SEED_DEMO=true")
-    tenant = sub.add_parser("tenant").add_subparsers(dest="action", required=True).add_parser("create")
+    tenants = sub.add_parser("tenant").add_subparsers(dest="action", required=True)
+    tenant = tenants.add_parser("create")
     tenant.add_argument("name")
     tenant.add_argument("--slug", required=True)
     tenant.add_argument("--plan", default="pilot", choices=["pilot", "growth", "scale"])
+    price = tenants.add_parser("plan")
+    price.add_argument("slug")
+    price.add_argument("--plan", required=True, choices=["pilot", "growth", "scale"])
+    price.add_argument("--rate", type=Decimal, help="USD per verified resolution")
+    price.add_argument("--fee", type=Decimal, help="USD per month")
     user = sub.add_parser("user").add_subparsers(dest="action", required=True).add_parser("add")
     user.add_argument("email")
     user.add_argument("--tenant", required=True)
@@ -140,6 +164,9 @@ def _main(argv: list[str] | None) -> None:
             reset()
         applied = migrate()
         print(f"migrations applied: {len(applied)}")
+    elif args.cmd == "tenant" and args.action == "plan":
+        asyncio.run(_with_pools(lambda: _set_plan(args.slug, args.plan, args.rate, args.fee)))
+        print(f"{args.slug} is on the {args.plan} plan")
     elif args.cmd == "tenant":
         tid, key = asyncio.run(_with_pools(lambda: _create_tenant(args.name, args.slug, args.plan)))
         print(f"tenant {args.slug} ready: {tid}\n  widget key: {key}\n"
