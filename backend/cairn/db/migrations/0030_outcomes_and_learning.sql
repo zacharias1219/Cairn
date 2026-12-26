@@ -34,3 +34,12 @@ with old as (
 )
 update outcomes set issues = array[refs.issue] from refs
 where outcomes.conversation_id = refs.id and outcomes.status = 'pending';
+
+-- ------------------------------------------------------------ erasure (F7)
+
+-- error names what went wrong and never quotes data. log_entry is what goes to the external erasure log
+-- (keyed hashes, no personal data) and logged_at when it got there.
+alter table erasure_requests add column error text;
+alter table erasure_requests add column log_entry jsonb;
+alter table erasure_requests add column logged_at timestamptz;
+create index on erasure_requests (tenant_id, customer_id);

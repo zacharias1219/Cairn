@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     # smtps://user:password@host or smtp://user:password@host:587 (STARTTLS required).
     smtp_url: str | None = None
 
+    # A file outside the database and its backups, on storage of its own, that lists completed erasures.
+    # After a restore the service stays closed until `cairn erasures replay` has repeated them.
+    erasure_log_path: str | None = None
+
     @property
     def secure_cookies(self) -> bool:
         return self.cookie_secure or self.env == "production"

@@ -8,25 +8,33 @@ workflows the tenant enabled and only with the customer's consent.
 Erasure is complete by construction: ``ERASURE_REGISTRY`` lists every table
 that can hold a customer's data, a CI test fails if a table with a
 customer_id column is missing from it, and one job deletes across every
-store and returns a receipt with counts per store.
+store and returns a receipt with counts per store. What other rows still say
+about the person is found through the database catalog (``memory.scrub``).
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import logging
+import re
 import uuid
 
 from psycopg import AsyncConnection
 
+from cairn.config import get_settings
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx, vec
+from cairn.db.locks import exclusive
 from cairn.engine import skills
 from cairn.engine.config import load_config
 from cairn.engine.fence import untrusted
 from cairn.knowledge.embed import embed
 from cairn.llm.gateway import ModelCall, ModelGateway
+from cairn.memory import erasure_log, scrub
+from cairn.memory.erasure_log import BACKUP_RETENTION_DAYS
 from cairn.security.pii import Tokenizer
 
-BACKUP_RETENTION_DAYS = 30
+log = logging.getLogger("cairn.memory")
+ERASURE_SLA_HOURS = 72
 
 # table -> how the erasure job handles it. "delete": rows removed;
 # "anonymize": the customer reference and content are stripped but counts and
@@ -51,6 +59,11 @@ ERASURE_REGISTRY: dict[str, str] = {
     "outcomes": "anonymize",
     "erasure_requests": "log",
 }
+
+# What an outcome keeps once its conversation is gone: the type, the money and the times.
+STRIP_OUTCOME = """issue_key=null, issues='{}',
+  evidence = jsonb_build_object('erased', true, 'turns', evidence->'turns',
+    'tool_calls', coalesce(evidence->'tool_calls', to_jsonb(jsonb_array_length(coalesce(evidence->'tool_results','[]')))))"""
 
 # In-process caches that may hold session data; erasure clears them too.
 CACHE_HOOKS: list = []
@@ -89,6 +102,8 @@ async def remember(tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> int:
         max_tokens=1024))
     items = [("summary", tok.reveal(res.data["summary"]))] + [("fact", tok.reveal(f)) for f in res.data["facts"]]
     async with tenant_tx(tenant_id) as conn:
+        # A conversation that was reopened is summed up again.
+        await conn.execute("delete from memory_items where source_conversation_id=%s", (conversation_id,))
         for kind, content in items:
             await conn.execute("""
                 insert into memory_items (tenant_id, customer_id, kind, content, embedding, source_conversation_id)
@@ -124,96 +139,139 @@ async def export_customer(tenant_id: uuid.UUID, customer_id: uuid.UUID) -> dict:
     }
 
 
-async def _erase_in_tx(conn: AsyncConnection, customer_id: uuid.UUID) -> dict[str, int]:
+async def erase_in_tx(conn: AsyncConnection, tenant_id: uuid.UUID, customer_id: uuid.UUID) -> dict[str, int]:
+    """Remove one customer from every store. Returns the counts for the receipt."""
     await conn.execute("select set_config('cairn.erasure', 'on', true)")
-    cust = await fetch_one(conn, "select email, phone from customers where id=%s", (customer_id,))
-    ident = [v for v in ((cust or {}).get("email"), (cust or {}).get("phone")) if v]
-    conv_ids = [r["id"] for r in await fetch_all(conn, "select id from conversations where customer_id=%s",
-                                                   (customer_id,))]
-    # Anonymous conversations where this person identified themselves before being linked.
-    for v in ident:
-        rows = await fetch_all(conn, """
-            select distinct m.conversation_id as id from messages m join conversations c on c.id = m.conversation_id
-            where c.customer_id is null and m.content ilike %s""", (f"%{v}%",))
-        conv_ids += [r["id"] for r in rows if r["id"] not in conv_ids]
+    cust = await fetch_one(conn, "select email, phone, crm_id from customers where id=%s for update", (customer_id,))
+    columns = await scrub.text_columns(conn)
+    pat = scrub.pattern(cust or {})
+    ids = {"cust": customer_id, "pat": pat}
+    # Their own conversations, and anonymous ones where they said who they were.
+    ids["convs"] = [r["id"] for r in await fetch_all(conn, f"""
+        select id from conversations c where customer_id=%(cust)s or (%(pat)s::text is not null and customer_id is null
+          and (({scrub.mentions(columns, "conversations")}) or exists (select 1 from messages m
+               where m.conversation_id = c.id and m.content ~* %(pat)s)))""", ids)]
+
+    linked = {r["t"] for r in await fetch_all(conn, "select table_name as t from information_schema.columns "
+                                                    "where table_schema='public' and column_name='conversation_id'")}
+    where = {}
+    for t, how in ERASURE_REGISTRY.items():
+        if how == "delete" and t not in ("customers", "conversations"):
+            where[t] = "customer_id=%(cust)s" + (" or conversation_id = any(%(convs)s)" if t in linked else "")
+            if pat:  # a row nobody linked to them, such as the check that proved who they were
+                where[t] += f" or (customer_id is null and ({scrub.mentions(columns, t)}))"
+    where["conversations"] = "id = any(%(convs)s)"
 
     counts: dict[str, int] = {}
-
-    async def count(table: str, where: str, params) -> None:
-        r = await fetch_one(conn, f"select count(*) as n from {table} where {where}", params)
-        counts[table] = counts.get(table, 0) + r["n"]
-
-    by_conv = "conversation_id = any(%s) or customer_id = %s"
-    for t in ("messages", "turns", "checkpoints", "turn_traces", "supervisor_verdicts", "rule_decisions",
-              "tool_calls", "handoffs", "outbox_emails", "chat_sessions", "customer_signals"):
-        await count(t, by_conv, (conv_ids, customer_id))
-    await count("memory_items", "customer_id = %s", (customer_id,))
-    await count("pap_sessions", "customer_id = %s", (customer_id,))
-    await count("pap_actions", "customer_id = %s", (customer_id,))
-    await count("conversations", "id = any(%s)", (conv_ids,))
+    for t, w in where.items():  # counted first: deleting one table empties others
+        counts[t] = (await fetch_one(conn, f"select count(*) as n from {t} where {w}", ids))["n"]
     counts["memory_embeddings"] = counts["memory_items"]
 
-    # Outcomes keep counts and timestamps but no content, so invoices stay auditable.
-    r = await fetch_one(conn, """
-        with u as (
-          update outcomes set customer_id = null, issue_key = null,
-            evidence = jsonb_build_object('erased', true, 'turns', evidence->'turns',
-                                          'tool_calls', jsonb_array_length(coalesce(evidence->'tool_results','[]')))
-          where customer_id = %s or conversation_id = any(%s) returning 1)
-        select count(*) as n from u""", (customer_id, conv_ids))
-    counts["outcomes_anonymized"] = r["n"]
+    # Outcomes keep counts and timestamps but no content, so invoices stay auditable. One still waiting can no
+    # longer be judged, because the signals that would speak against it are going too: it is never charged.
+    cur = await conn.execute(f"""
+        update outcomes set customer_id=null, {STRIP_OUTCOME},
+          nonbillable_reason = case when status='pending' then 'the customer was erased before the window closed'
+                                    else nonbillable_reason end,
+          finalized_at = coalesce(finalized_at, now()), status='final'
+        where customer_id = %(cust)s or conversation_id = any(%(convs)s)""", ids)
+    counts["outcomes_anonymized"] = cur.rowcount
 
-    for t in ("pap_actions", "pap_sessions", "memory_items"):
-        await conn.execute(f"delete from {t} where customer_id = %s", (customer_id,))
-    for t in ("tool_calls", "customer_signals", "chat_sessions", "outbox_emails", "handoffs", "rule_decisions",
-              "supervisor_verdicts", "turn_traces", "checkpoints", "turns", "messages"):
-        await conn.execute(f"delete from {t} where conversation_id = any(%s) or customer_id = %s",
-                           (conv_ids, customer_id))
-    await conn.execute("delete from conversations where id = any(%s)", (conv_ids,))
-    r = await fetch_one(conn, "with d as (delete from customers where id=%s returning 1) select count(*) as n from d",
-                        (customer_id,))
-    counts["customers"] = r["n"]
-    for hook in CACHE_HOOKS:
-        counts["session_cache"] = counts.get("session_cache", 0) + int(hook(str(customer_id), conv_ids) or 0)
-    counts.setdefault("session_cache", 0)
+    for t, w in where.items():
+        await conn.execute(f"delete from {t} where {w}", ids)
+    cur = await conn.execute("delete from customers where id=%s", (customer_id,))
+    counts["customers"] = cur.rowcount
+
+    # What is left are mentions: other people's messages, saved test cases, jobs, the audit log.
+    for old, new in ((re.escape(str(customer_id)), scrub.pseudonym(customer_id)), (pat, scrub.ERASED)):
+        for t, n in (await scrub.replace_everywhere(conn, columns, old, new) if old else {}).items():
+            counts[f"{t}_redacted"] = counts.get(f"{t}_redacted", 0) + n
+    counts["session_cache"] = sum(int(hook(str(customer_id), ids["convs"]) or 0) for hook in CACHE_HOOKS)
     return counts
 
 
-async def erase_customer(tenant_id: uuid.UUID, customer_id: uuid.UUID, requested_by: str,
+# ------------------------------------------------------------------ requests
+
+_VIEW = """id, customer_id, requested_by, requested_at, completed_at, status, error, receipt,
+  requested_at + make_interval(hours => %(sla)s) as due_at,
+  coalesce(completed_at, now()) > requested_at + make_interval(hours => %(sla)s) as overdue"""
+
+
+async def request_erasure(conn: AsyncConnection, tenant_id: uuid.UUID, customer_id: uuid.UUID, requested_by: str) -> dict:
+    """The open request for this customer, or a new one. A repeated request keeps its original date."""
+    row = await fetch_one(conn, "select id from erasure_requests where customer_id=%s and status <> 'completed' "
+                                "order by requested_at limit 1 for update", (customer_id,))
+    row = row or await fetch_one(conn, "insert into erasure_requests (tenant_id, customer_id, requested_by) "
+                                       "values (%s,%s,%s) returning id", (tenant_id, customer_id, requested_by))
+    return await erasure(conn, row["id"])
+
+
+async def erasure(conn: AsyncConnection, request_id: uuid.UUID) -> dict | None:
+    return await fetch_one(conn, f"select {_VIEW} from erasure_requests where id=%(id)s",
+                           {"id": request_id, "sla": ERASURE_SLA_HOURS})
+
+
+async def erasures(conn: AsyncConnection) -> dict:
+    rows = await fetch_all(conn, f"select {_VIEW} from erasure_requests order by requested_at desc", {"sla": ERASURE_SLA_HOURS})
+    done = [r for r in rows if r["status"] == "completed"]
+    return {"items": rows, "sla": {
+        "hours": ERASURE_SLA_HOURS, "completed": len(done), "open": len(rows) - len(done),
+        "failed": sum(r["status"] == "failed" for r in rows), "overdue": sum(r["overdue"] for r in rows if r not in done),
+        "within_sla_pct": round(100 * sum(not r["overdue"] for r in done) / len(done), 1) if done else None}}
+
+
+async def erase_customer(tenant_id: uuid.UUID, customer_id: uuid.UUID | None, requested_by: str,
                          request_id: uuid.UUID | None = None) -> dict:
+    """Erase now and return the receipt. A failure undoes everything but stays on the request."""
     async with tenant_tx(tenant_id) as conn:
         if request_id is None:
-            req = await fetch_one(conn, "insert into erasure_requests (tenant_id, customer_id, requested_by, status) "
-                                        "values (%s,%s,%s,'running') returning *", (tenant_id, customer_id, requested_by))
+            request_id = (await request_erasure(conn, tenant_id, customer_id, requested_by))["id"]
         else:
-            req = await fetch_one(conn, "update erasure_requests set status='running' where id=%s returning *",
-                                  (request_id,))
-        counts = await _erase_in_tx(conn, customer_id)
-        now = dt.datetime.now(dt.UTC)
-        receipt = {
-            "request_id": str(req["id"]), "customer_id": str(customer_id), "requested_at": req["requested_at"],
-            "completed_at": now, "counts": counts,
-            "backup_retention_days": BACKUP_RETENTION_DAYS,
-            "backups_expire_by": (now + dt.timedelta(days=BACKUP_RETENTION_DAYS)).date().isoformat(),
-            "note": "Backups expire on a fixed window. After any restore, the erasure log is replayed before the "
-                    "system accepts traffic.",
-        }
-        await conn.execute("update erasure_requests set status='completed', completed_at=%s, receipt=%s where id=%s",
-                           (now, Jsonb(receipt), req["id"]))
-        await conn.execute("""insert into admin_audit (tenant_id, actor_label, action, target, detail)
-                              values (%s,%s,'privacy.erase',%s,%s)""",
-                           (tenant_id, requested_by, f"customer:{customer_id}", Jsonb({"counts": counts})))
+            customer_id = (await fetch_one(conn, "select customer_id from erasure_requests where id=%s", (request_id,)))["customer_id"]
+    async with exclusive(f"erase:{customer_id}"):
+        async with tenant_tx(tenant_id) as conn:
+            req = await fetch_one(conn, "update erasure_requests set status = case when status='completed' then status "
+                                        "else 'running' end where id=%s returning *", (request_id,))
+        if req["status"] == "completed":
+            return req["receipt"]
+        try:
+            receipt = await _erase(tenant_id, customer_id, req)
+        except Exception as e:
+            async with tenant_tx(tenant_id) as conn:  # the kind of error only: its text may quote the data
+                await conn.execute("update erasure_requests set status='failed', error=%s where id=%s",
+                                   (type(e).__name__, request_id))
+            raise
+    try:
+        await erasure_log.record(tenant_id)
+    except OSError:
+        log.exception("the erasure log could not be written; it is tried again every minute")
     return receipt
 
 
-async def replay_erasures(tenant_id: uuid.UUID) -> int:
-    """After a restore from backup: re-apply every completed erasure."""
+async def _erase(tenant_id: uuid.UUID, customer_id: uuid.UUID, req: dict) -> dict:
     async with tenant_tx(tenant_id) as conn:
-        reqs = await fetch_all(conn, "select customer_id from erasure_requests where status='completed'")
-        n = 0
-        for r in reqs:
-            exists = await fetch_one(conn, "select 1 from customers where id=%s", (r["customer_id"],))
-            if exists:
-                await _erase_in_tx(conn, r["customer_id"])
-                n += 1
-    return n
+        entry = {"request_id": str(req["id"]), "tenant_id": str(tenant_id), "customer_id": str(customer_id),
+                 "identifiers": await scrub.hashes(conn, tenant_id, customer_id)}
+        # Tickets we opened at the company's help desk are theirs to delete.
+        tickets = await fetch_all(conn, "select external_ref from handoffs where customer_id=%s and external_ref is not null",
+                                  (customer_id,))
+        counts = await erase_in_tx(conn, tenant_id, customer_id)
+        now = dt.datetime.now(dt.UTC)
+        receipt = {
+            "request_id": str(req["id"]), "customer_id": str(customer_id), "requested_at": req["requested_at"],
+            "completed_at": now, "counts": counts, "help_desk_copies": [t["external_ref"] for t in tickets],
+            "backup_retention_days": BACKUP_RETENTION_DAYS,
+            "backups_expire_by": (now + dt.timedelta(days=BACKUP_RETENTION_DAYS)).date().isoformat(),
+            "note": "Backups expire on a fixed window. " + (
+                "After a restore, erasures are replayed from the external log before the system accepts traffic."
+                if get_settings().erasure_log_path else
+                "No external erasure log is configured, so after a restore this erasure must be repeated by hand."),
+        }
+        await conn.execute("update erasure_requests set status='completed', completed_at=%s, receipt=%s, error=null, "
+                           "log_entry=%s where id=%s",
+                           (now, Jsonb(receipt), Jsonb({**entry, "completed_at": now}), req["id"]))
+        await conn.execute("""insert into admin_audit (tenant_id, actor_label, action, target, detail)
+                              values (%s,%s,'privacy.erase',%s,%s)""",
+                           (tenant_id, req["requested_by"], f"customer:{scrub.pseudonym(customer_id)}",
+                            Jsonb({"request_id": req["id"], "counts": counts})))
+    return receipt

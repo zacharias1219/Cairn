@@ -60,6 +60,12 @@ def sha256(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def keyed_hash(purpose: str, value: str) -> str:
+    """A hash nobody can reproduce from a list of guesses without the master key."""
+    key = base64.b64decode(get_settings().encryption_master_key)
+    return hmac.new(key, f"cairn.{purpose}:{value}".encode(), hashlib.sha256).hexdigest()
+
+
 def random_token(prefix: str, nbytes: int = 24) -> str:
     return f"{prefix}_{secrets.token_urlsafe(nbytes)}"
 

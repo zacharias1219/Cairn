@@ -10,7 +10,8 @@ from pydantic import BaseModel
 
 from cairn.api.deps import Principal, admin, audit, builder, viewer
 from cairn.db.core import fetch_all, fetch_one, tenant_tx
-from cairn.memory.store import erase_customer, export_customer
+from cairn.jobs.queue import enqueue
+from cairn.memory.store import erase_customer, erasure, erasures, export_customer, request_erasure
 
 router = APIRouter()
 
@@ -63,16 +64,33 @@ async def customer_export(cid: uuid.UUID, p: Principal = Depends(admin)):
                     headers={"content-disposition": f"attachment; filename=customer-{cid}.json"})
 
 
-@router.post("/customers/{cid}/erase")
-async def customer_erase(cid: uuid.UUID, p: Principal = Depends(admin)):
+@router.post("/customers/{cid}/erase", status_code=202)
+async def customer_erase(cid: uuid.UUID, response: Response, wait: bool = False, p: Principal = Depends(admin)):
+    """Queue the erasure and return its request to follow. With ``wait`` it is done when this returns."""
     async with tenant_tx(p.tenant_id) as conn:
-        exists = await fetch_one(conn, "select 1 from customers where id=%s", (cid,))
-    if not exists:
-        raise HTTPException(404, "customer not found")
-    return await erase_customer(p.tenant_id, cid, p.label)
+        if not await fetch_one(conn, "select 1 from customers where id=%s", (cid,)):
+            raise HTTPException(404, "customer not found")
+        req = await request_erasure(conn, p.tenant_id, cid, p.label)
+        if not wait and req["status"] != "running":
+            await conn.execute("update erasure_requests set status='queued' where id=%s", (req["id"],))
+            await enqueue(conn, p.tenant_id, "erase_customer", {"request_id": req["id"]})
+    if wait:
+        await erase_customer(p.tenant_id, cid, p.label, req["id"])
+        response.status_code = 200
+    async with tenant_tx(p.tenant_id) as conn:
+        return await erasure(conn, req["id"])
 
 
 @router.get("/erasures")
-async def erasures(p: Principal = Depends(viewer)):
+async def erasure_list(p: Principal = Depends(viewer)):
     async with tenant_tx(p.tenant_id) as conn:
-        return {"items": await fetch_all(conn, "select * from erasure_requests order by requested_at desc")}
+        return await erasures(conn)
+
+
+@router.get("/erasures/{rid}")
+async def erasure_get(rid: uuid.UUID, p: Principal = Depends(viewer)):
+    async with tenant_tx(p.tenant_id) as conn:
+        row = await erasure(conn, rid)
+    if row is None:
+        raise HTTPException(404, "erasure request not found")
+    return row

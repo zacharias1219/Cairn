@@ -536,9 +536,12 @@ async def _recall(ctx: TurnContext, conn: AsyncConnection, state: dict, q: str) 
         return []
     if state.get("intent") not in mem_cfg.get("workflows", []):
         return []
-    cust = await fetch_one(conn, "select memory_consent from customers where id=%s", (cid,))
+    cust = await fetch_one(conn, "select memory_consent, email from customers where id=%s", (cid,))
     if not cust or not cust["memory_consent"]:
         return []
+    facts = state["facts"]
+    if not facts.get("verified") or not cust["email"] or (facts.get("email") or "").lower() != cust["email"]:
+        return []  # only for the customer themselves: a From address can be anyone's
     rows = await fetch_all(conn, """
         select content from memory_items where customer_id=%s and (source_conversation_id is distinct from %s)
         order by embedding <=> %s::vector limit 3""", (cid, ctx.conversation_id, vec(embed(q))))

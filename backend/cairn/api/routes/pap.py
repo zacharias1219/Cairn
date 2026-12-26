@@ -97,6 +97,7 @@ async def authorize_submit(slug: str, sid: uuid.UUID, email: str = Form(...), or
                              "We couldn't match that email and order number. Please try again.")
     async with tenant_tx(t["id"]) as conn:
         cust = await resolve_customer(conn, t["id"], CustomerRef(email=email.strip().lower(), verified=True))
+        await conn.execute("update tool_calls set customer_id=%s where id=%s", (cust, out.call_id))
     granted = ["read"] + (["write"] if allow_write and "write" in s["scopes"] else [])
     code, info = await g.consent(t["id"], sid, customer_id=cust, granted=granted, method="email+order verification")
     q = urllib.parse.urlencode({"code": code, **({"state": info["state"]} if info.get("state") else {})})

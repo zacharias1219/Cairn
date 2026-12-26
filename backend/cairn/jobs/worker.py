@@ -14,6 +14,7 @@ from cairn.config import get_settings
 from cairn.db.core import fetch_all, system_tx
 from cairn.jobs import queue
 from cairn.jobs.registry import HANDLERS, PERIODIC
+from cairn.memory import erasure_log
 
 log = logging.getLogger("cairn.worker")
 
@@ -74,6 +75,10 @@ async def run_forever(stop: asyncio.Event | None = None) -> None:
     last: dict[str, float] = {}
     while not (stop and stop.is_set()):
         try:
+            if why := await erasure_log.problem():  # a restored database must not mail people it should have forgotten
+                log.error("not working yet: %s", why)
+                await asyncio.sleep(5)
+                continue
             await queue.reclaim_stale()
             await periodic(last)
             job = await queue.claim()

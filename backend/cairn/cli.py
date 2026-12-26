@@ -7,6 +7,7 @@
                                change what a company pays; the rate and fee are for the Scale plan
     cairn user add EMAIL --tenant SLUG --name NAME --role admin|builder|viewer
                                add a person; the password is asked for, or read from stdin
+    cairn erasures replay      after restoring a backup: repeat the erasures made since then
     cairn seed                 provision the Acme Outfitters demo company (never in production)
     cairn demo-traffic         generate realistic history for the console
     cairn eval run             run every evaluation; exit 1 if a gate fails
@@ -142,6 +143,7 @@ def _main(argv: list[str] | None) -> None:
     user.add_argument("--tenant", required=True)
     user.add_argument("--name", required=True)
     user.add_argument("--role", required=True, choices=["admin", "builder", "viewer"])
+    sub.add_parser("erasures").add_argument("action", choices=["replay"])
     dt = sub.add_parser("demo-traffic")
     dt.add_argument("--slug", default="acme")
     dt.add_argument("--conversations", type=int, default=140)
@@ -184,6 +186,12 @@ def _main(argv: list[str] | None) -> None:
         tid = asyncio.run(_with_pools(lambda: provision_demo(args.slug)))
         print(f"tenant {args.slug} ready: {tid}")
         print("  sign in as admin@acme.test / cairn-demo (also builder@ and viewer@)")
+    elif args.cmd == "erasures":
+        from cairn.memory import erasure_log
+
+        if not get_settings().erasure_log_path:
+            raise SystemExit("CAIRN_ERASURE_LOG_PATH is not set, so there is no log to replay")
+        print(f"erasures replayed: {asyncio.run(_with_pools(erasure_log.replay))}")
     elif args.cmd == "demo-traffic":
         from cairn.demo import generate
 
