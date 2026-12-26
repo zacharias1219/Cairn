@@ -68,3 +68,34 @@ begin
   end if;
   raise exception 'trail tables are append-only (%.%)', tg_table_name, tg_op;
 end $$;
+
+-- ---------------------------------------------------- contact reasons (F13)
+
+-- in_scope: at least one turn was about something the agent is meant to solve.
+alter table outcomes add column in_scope boolean not null default false;
+update outcomes set in_scope = intent in ('order_status','refund_request','cancel_subscription','change_address',
+                                          'policy_question','complaint');
+
+create table contact_reasons (
+  id          uuid primary key default gen_random_uuid(),
+  tenant_id   uuid not null references tenants(id) on delete cascade,
+  label       text not null,
+  centroid    vector(384) not null,
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+select cairn_protect('contact_reasons');
+
+-- What a closed conversation was about, in a line without personal data, and the group it fell into.
+create table conversation_topics (
+  conversation_id uuid primary key references conversations(id) on delete cascade,
+  tenant_id       uuid not null references tenants(id) on delete cascade,
+  customer_id     uuid references customers(id) on delete cascade,
+  summary         text not null,
+  heading         text not null,     -- the part of the summary that names the subject
+  embedding       vector(384) not null,
+  reason_id       uuid references contact_reasons(id) on delete set null,
+  created_at      timestamptz not null default now()
+);
+create index on conversation_topics (tenant_id, reason_id);
+select cairn_protect('conversation_topics');

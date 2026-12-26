@@ -54,6 +54,7 @@ ERASURE_REGISTRY: dict[str, str] = {
     "handoffs": "delete",
     "outbox_emails": "delete",
     "memory_items": "delete",
+    "conversation_topics": "delete",
     "pap_sessions": "delete",
     "pap_actions": "delete",
     "outcomes": "anonymize",

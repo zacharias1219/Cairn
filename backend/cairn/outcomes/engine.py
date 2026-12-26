@@ -23,7 +23,7 @@ from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx
 from cairn.db.locks import exclusive
 from cairn.engine.config import load_config
 from cairn.outcomes import billing
-from cairn.outcomes.issues import SMALL_TALK, named, same_issue
+from cairn.outcomes.issues import IN_SCOPE, SMALL_TALK, named, same_issue
 
 DEFAULT_WINDOW_HOURS = 72
 _UNSURE = re.compile(r"\b(?:not (?:entirely |completely |quite )?(?:certain|sure)|unsure|rather not guess)\b", re.I)
@@ -56,6 +56,7 @@ async def _classify(conn: AsyncConnection, conv: dict) -> tuple[str, dict]:
     evidence = {
         "turns": len(turns),
         "intent": conv["intent"],
+        "in_scope": any(t["intent"] in IN_SCOPE for t in turns),
         "proof": proof,
         "unresolved_because": problem,
         "tool_results": [{"tool": c["tool_name"], "status": c["status"], "call_id": c["id"],
@@ -182,16 +183,18 @@ async def close_conversation(tenant_id: uuid.UUID, conversation_id: uuid.UUID, r
         typ, evidence = await _classify(conn, conv)
         if before and (repeat := await _repeat_contact(conn, before)):
             evidence["repeat_contact"] = repeat
+        await conn.execute("delete from conversation_topics where conversation_id=%s", (conversation_id,))  # summed up again
         return await fetch_one(conn, """
             insert into outcomes (tenant_id, conversation_id, customer_id, channel, type, intent, issue_key, issues,
-              evidence, is_test, ended_at, window_ends_at)
-            values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+              evidence, in_scope, is_test, ended_at, window_ends_at)
+            values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             on conflict (conversation_id) do update set customer_id=excluded.customer_id, type=excluded.type,
-              intent=excluded.intent, issue_key=excluded.issue_key, issues=excluded.issues, evidence=excluded.evidence,
+              intent=excluded.intent, issue_key=excluded.issue_key, issues=excluded.issues, evidence=excluded.evidence, in_scope=excluded.in_scope,
               ended_at=excluded.ended_at, window_ends_at=excluded.window_ends_at
             returning *""",
             (tenant_id, conversation_id, conv["customer_id"], conv["channel"], typ, conv["intent"], conv["issue_key"],
-             await _issues(conn, conversation_id), Jsonb(evidence), conv["is_test"], ended, ended + _window(cfg)))
+             await _issues(conn, conversation_id), Jsonb(evidence), evidence["in_scope"],
+             conv["is_test"], ended, ended + _window(cfg)))
 
 
 async def finalize_due(tenant_id: uuid.UUID, now: dt.datetime | None = None) -> int:
@@ -219,8 +222,10 @@ async def finalize_due(tenant_id: uuid.UUID, now: dt.datetime | None = None) -> 
             spent += amount
             await conn.execute("""
                 update outcomes set status='final', type=%s, verified=%s, billable=%s, amount_usd=%s, nonbillable_reason=%s,
-                  evidence=%s, finalized_at=%s where id=%s""",
-                (o["type"], not why_not, amount > 0, amount, why_not or uncharged, Jsonb(o["evidence"]), now, o["id"]))
+    evidence=%s,
+                  in_scope = in_scope or %s, finalized_at=%s where id=%s""",
+                (o["type"], not why_not, amount > 0, amount, why_not or uncharged, Jsonb(o["evidence"]),
+                 bool(o["evidence"].get("in_scope")), now, o["id"]))
             n += 1
     return n
 

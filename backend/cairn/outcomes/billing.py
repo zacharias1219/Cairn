@@ -15,9 +15,9 @@ from decimal import Decimal
 from psycopg import AsyncConnection
 
 from cairn.db.core import fetch_all, fetch_one
-from cairn.engine.skills import ACT_INTENTS
+from cairn.outcomes.issues import IN_SCOPE
 
-WORKFLOWS = {*ACT_INTENTS, "policy_question"}
+WORKFLOWS = IN_SCOPE - {"complaint"}  # a complaint belongs to the workflow it is about
 
 
 @dataclass(frozen=True)

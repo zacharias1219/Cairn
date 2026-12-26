@@ -11,6 +11,8 @@ from collections.abc import Iterable
 
 from cairn.engine.skills import ACT_INTENTS
 
+# What the agent is meant to solve; the resolution rate is measured over these.
+IN_SCOPE = {*ACT_INTENTS, "policy_question", "complaint"}
 SMALL_TALK = {"thanks", "greeting"}
 _NAMED = ("order:", "subscription:")
 
