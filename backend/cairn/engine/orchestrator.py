@@ -19,10 +19,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -31,6 +33,7 @@ from psycopg import AsyncConnection
 from cairn.channels import delivery
 from cairn.channels.message import Message
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx, vec
+from cairn.db.locks import exclusive
 from cairn.engine import skills
 from cairn.engine.config import load_config
 from cairn.jobs.queue import enqueue
@@ -107,11 +110,11 @@ class TurnResult:
     status: str
     action: str
     reply: str
-    verdict: str | None
-    citations: list[dict]
-    latency_ms: int
-    cost_usd: float
-    steps: int
+    verdict: str | None = None
+    citations: list[dict] = field(default_factory=list)
+    latency_ms: int = 0
+    cost_usd: float = 0.0
+    steps: int = 0
     approval: dict | None = None
 
 
@@ -121,14 +124,29 @@ async def _noop(_: dict) -> None:
 
 # ----------------------------------------------------------------- entry
 
-_locks: dict[str, asyncio.Lock] = {}
+log = logging.getLogger("cairn.engine")
+MAX_RESUMES = 3
 
 
-def _lock(conversation_id) -> asyncio.Lock:
-    key = str(conversation_id)
-    if key not in _locks:
-        _locks[key] = asyncio.Lock()
-    return _locks[key]
+@asynccontextmanager
+async def _turn_at_a_time(tenant_id: uuid.UUID, conversation_id: uuid.UUID | str, emit: Emit) -> AsyncIterator[None]:
+    """Exclusive use of a conversation, in every process, with no earlier turn left half done."""
+    async with exclusive(f"conversation:{conversation_id}"):
+        async with tenant_tx(tenant_id) as conn:
+            orphans = await fetch_all(conn, "select id from turns where conversation_id=%s and status='running' "
+                                            "order by seq", (conversation_id,))
+        for t in orphans:  # whoever was running these is gone, or we would not hold the lock
+            await _resume(tenant_id, t["id"], emit, None)
+        yield
+
+
+async def _open_turn(conn: AsyncConnection, tenant_id, conv: dict, config_version: int | None,
+                     approval_call_id=None) -> dict:
+    return await fetch_one(conn, """
+        insert into turns (tenant_id, conversation_id, customer_id, config_version, approval_call_id, seq)
+        values (%s,%s,%s,%s,%s, (select coalesce(max(seq),0)+1 from turns where conversation_id=%s))
+        returning id, seq""",
+        (tenant_id, conv["id"], conv["customer_id"], config_version, approval_call_id, conv["id"]))
 
 
 async def handle_message(
@@ -138,17 +156,15 @@ async def handle_message(
     """Run one customer turn end to end."""
     tenant_id = uuid.UUID(msg.tenant_id)
     emit = emit or _noop
-    async with _lock(conversation_id):
+    async with _turn_at_a_time(tenant_id, conversation_id, emit):
+        # The message, its turn and the first checkpoint are stored together: from here on it cannot be lost.
         async with tenant_tx(tenant_id) as conn:
             conv = await fetch_one(conn, "select * from conversations where id=%s for update", (conversation_id,))
             if conv is None:
                 raise LookupError("conversation not found")
-            seq = (await fetch_one(conn, "select coalesce(max(seq),0)+1 as n from turns where conversation_id=%s",
-                                   (conversation_id,)))["n"]
-            turn = await fetch_one(conn, """
-                insert into turns (tenant_id, conversation_id, customer_id, seq, config_version)
-                values (%s,%s,%s,%s,%s) returning id""",
-                (tenant_id, conversation_id, conv["customer_id"], seq, config_version))
+            cfg, version = (config_override, config_version or 0) if config_override else await load_config(
+                conn, draft=use_draft_config)
+            turn = await _open_turn(conn, tenant_id, conv, version)
             mrow = await fetch_one(conn, """
                 insert into messages (tenant_id, conversation_id, customer_id, turn_id, role, channel, content,
                   attachments, metadata)
@@ -158,96 +174,113 @@ async def handle_message(
                  Jsonb([a.model_dump() for a in msg.attachments]), Jsonb({**msg.metadata, "channel": msg.channel.model_dump()})))
             await conn.execute("update turns set input_message_id=%s where id=%s", (mrow["id"], turn["id"]))
             await conn.execute("update conversations set last_activity_at=now() where id=%s", (conversation_id,))
-            cfg, version = (config_override, config_version or 0) if config_override else await load_config(
-                conn, draft=use_draft_config)
-            await conn.execute("update turns set config_version=%s where id=%s", (version, turn["id"]))
-            history = await _history(conn, conversation_id, exclude=mrow["id"])
             cstate = conv["state"] or {}
-
-        state: dict[str, Any] = {
-            "seq": seq, "steps": 0, "channel": msg.channel.type, "t0": time.time(),
-            "cost_usd": float(cstate.get("cost_usd", 0.0)),
-            "message": {"id": str(mrow["id"]), "content": msg.content},
-            "history": history,
-            "facts": cstate.get("facts", {}),
-            "pending_action": cstate.get("pending_action"),
-            "pending_approval": cstate.get("pending_approval"),
-            "awaiting": cstate.get("awaiting"),
-            "tok": cstate.get("tok", {}),
-            "customer_id": str(conv["customer_id"]) if conv["customer_id"] else None,
-            "untrusted_source": "outside_agent" if msg.channel.type == "pap" else "customer",
-            "results": [], "attempts": 0, "verdicts": [], "act_iterations": 0,
-            "next": "triage",
-        }
-        if msg.customer.verified and msg.customer.email:
-            state["facts"]["verified"] = True
-            state["facts"]["email"] = msg.customer.email
-        ctx = await _context(tenant_id, conversation_id, turn["id"], cfg, version, emit, conv["is_test"], inject)
-        await _checkpoint(ctx, state, "start", 0)
+            state: dict[str, Any] = {
+                "seq": turn["seq"], "steps": 0, "channel": msg.channel.type, "t0": time.time(),
+                "cost_usd": float(cstate.get("cost_usd", 0.0)),
+                "message": {"id": str(mrow["id"]), "content": msg.content},
+                "history": await _history(conn, conversation_id, exclude=mrow["id"]),
+                "facts": cstate.get("facts", {}),
+                "pending_action": cstate.get("pending_action"),
+                "pending_approval": cstate.get("pending_approval"),
+                "awaiting": cstate.get("awaiting"),
+                "tok": cstate.get("tok", {}),
+                "customer_id": str(conv["customer_id"]) if conv["customer_id"] else None,
+                "untrusted_source": "outside_agent" if msg.channel.type == "pap" else "customer",
+                "results": [], "attempts": 0, "verdicts": [], "act_iterations": 0,
+                "next": "triage",
+            }
+            if msg.customer.verified and msg.customer.email:
+                state["facts"]["verified"] = True
+                state["facts"]["email"] = msg.customer.email
+            ctx = await _context(conn, tenant_id, conv, turn["id"], cfg, version, emit, inject)
+            await _checkpoint(conn, ctx, state, "start", 0)
         return await _run(ctx, state)
 
 
-async def resume_turn(tenant_id: uuid.UUID, turn_id: uuid.UUID, *, emit: Emit | None = None,
-                      inject: dict | None = None) -> TurnResult:
-    """Continue a turn from its last checkpoint (after a crash or restart)."""
+async def resume_turn(tenant_id: uuid.UUID, turn_id: uuid.UUID | str, *, emit: Emit | None = None,
+                      inject: dict | None = None, wait: float = 120.0) -> TurnResult:
+    """Continue a turn from its last checkpoint (after a crash or restart).
+
+    Raises Busy when another process still has the conversation after ``wait`` seconds."""
+    async with tenant_tx(tenant_id) as conn:
+        turn = await fetch_one(conn, "select conversation_id from turns where id=%s", (turn_id,))
+    if turn is None:
+        raise LookupError("turn not found")
+    async with exclusive(f"conversation:{turn['conversation_id']}", wait=wait):
+        return await _resume(tenant_id, turn_id, emit or _noop, inject)
+
+
+async def _resume(tenant_id: uuid.UUID, turn_id: uuid.UUID | str, emit: Emit, inject: dict | None) -> TurnResult:
     async with tenant_tx(tenant_id) as conn:
         cp = await fetch_one(conn, "select * from checkpoints where turn_id=%s order by step_index desc limit 1",
                              (turn_id,))
-        turn = await fetch_one(conn, "select * from turns where id=%s", (turn_id,))
-        if cp is None or turn is None:
-            raise LookupError("no checkpoint for turn")
-        conv = await fetch_one(conn, "select is_test from conversations where id=%s", (turn["conversation_id"],))
+        turn = await fetch_one(conn, "update turns set resumes=resumes+1 where id=%s returning *", (turn_id,))
+        if cp is None or turn["resumes"] > MAX_RESUMES + 2:  # not even the handover works; stop trying
+            log.error("turn %s could not be recovered", turn_id)
+            await conn.execute("update turns set status='failed', completed_at=now() where id=%s", (turn_id,))
+            return TurnResult(str(turn_id), str(turn["conversation_id"]), "failed", "none", "")
+        conv = await fetch_one(conn, "select * from conversations where id=%s", (turn["conversation_id"],))
         cfg, version = await load_config(conn, version=turn["config_version"])
+        ctx = await _context(conn, tenant_id, conv, turn["id"], cfg, version, emit, inject)
     state = cp["state"]
-    if not state.get("next"):
-        return _result_from_state(turn_id, turn["conversation_id"], state)
-    ctx = await _context(tenant_id, turn["conversation_id"], turn_id, cfg, version, emit or _noop,
-                         conv["is_test"], inject)
-    async with _lock(turn["conversation_id"]):
-        return await _run(ctx, state)
+    if turn["status"] == "running" and turn["resumes"] > MAX_RESUMES:
+        state["escalation"] = {"code": "interrupted", "reason": f"The turn stopped {MAX_RESUMES} times at step "
+                                                                f"{state['next']}"}
+        state["next"] = "escalate"
+    return await _run(ctx, state)
 
 
-async def continue_after_approval(tenant_id: uuid.UUID, call_id: uuid.UUID, *, emit: Emit | None = None) -> TurnResult:
+async def continue_after_approval(tenant_id: uuid.UUID, call_id: uuid.UUID | str, *, emit: Emit | None = None,
+                                  ) -> TurnResult:
     """Resume a parked conversation once a human approved or denied its action."""
+    emit = emit or _noop
     async with tenant_tx(tenant_id) as conn:
         call = await fetch_one(conn, "select * from tool_calls where id=%s", (call_id,))
-        if call is None or call["status"] not in ("approved", "denied"):
-            raise ValueError("call is not decided")
-        parked = await fetch_one(conn, "select * from checkpoints where turn_id=%s order by step_index desc limit 1",
-                                 (call["turn_id"],))
-        conv = await fetch_one(conn, "select * from conversations where id=%s", (call["conversation_id"],))
-        seq = (await fetch_one(conn, "select coalesce(max(seq),0)+1 as n from turns where conversation_id=%s",
-                               (conv["id"],)))["n"]
-        prev_turn = await fetch_one(conn, "select config_version from turns where id=%s", (call["turn_id"],))
-        turn = await fetch_one(conn, """
-            insert into turns (tenant_id, conversation_id, customer_id, seq, config_version)
-            values (%s,%s,%s,%s,%s) returning id""",
-            (tenant_id, conv["id"], conv["customer_id"], seq, prev_turn["config_version"]))
-        cfg, version = await load_config(conn, version=prev_turn["config_version"])
-        history = await _history(conn, conv["id"])
-    state = copy.deepcopy(parked["state"])
-    state.update({
-        "seq": seq, "steps": 0, "t0": time.time(), "history": history, "results": [], "attempts": 0,
-        "verdicts": [], "act_iterations": 0, "draft": None, "feedback": None,
-        "facts": (conv["state"] or {}).get("facts", state.get("facts", {})),
-        "approval_call_id": str(call_id), "next": "execute_approved",
-        "customer_id": str(conv["customer_id"]) if conv["customer_id"] else None, "final": None,
-        "message": {"id": None, "content": ""},
-    })
-    ctx = await _context(tenant_id, conv["id"], turn["id"], cfg, version, emit or _noop, conv["is_test"], None)
-    async with _lock(conv["id"]):
-        await _checkpoint(ctx, state, "start", 0)
+    if call is None or call["status"] not in ("approved", "denied"):
+        raise ValueError("call is not decided")
+    async with _turn_at_a_time(tenant_id, call["conversation_id"], emit):
+        async with tenant_tx(tenant_id) as conn:
+            parked = await fetch_one(conn, "select * from checkpoints where turn_id=%s order by step_index desc limit 1",
+                                     (call["turn_id"],))
+            conv = await fetch_one(conn, "select * from conversations where id=%s for update", (call["conversation_id"],))
+            prev = await fetch_one(conn, "select config_version from turns where id=%s", (call["turn_id"],))
+            done = await fetch_one(conn, "select id from turns where approval_call_id=%s", (call_id,))
+            if done:
+                raise ValueError("this decision was already followed up")
+            turn = await _open_turn(conn, tenant_id, conv, prev["config_version"], call_id)
+            cfg, version = await load_config(conn, version=prev["config_version"])
+            state = copy.deepcopy(parked["state"])
+            state.update({
+                "seq": turn["seq"], "steps": 0, "t0": time.time(), "history": await _history(conn, conv["id"]),
+                "results": [], "attempts": 0, "verdicts": [], "act_iterations": 0, "draft": None, "feedback": None,
+                "facts": (conv["state"] or {}).get("facts", state.get("facts", {})),
+                "approval_call_id": str(call_id), "next": "execute_approved",
+                "customer_id": str(conv["customer_id"]) if conv["customer_id"] else None, "final": None,
+                "message": {"id": None, "content": ""},
+            })
+            ctx = await _context(conn, tenant_id, conv, turn["id"], cfg, version, emit, None)
+            await _checkpoint(conn, ctx, state, "start", 0)
         return await _run(ctx, state)
 
 
-async def _context(tenant_id, conversation_id, turn_id, cfg, version, emit, is_test, inject) -> TurnContext:
-    async with tenant_tx(tenant_id) as conn:
-        rules = await load_active_rules(conn)
-        tools = await layer.load_tools(conn)
+async def _context(conn: AsyncConnection, tenant_id, conv: dict, turn_id, cfg, version, emit, inject) -> TurnContext:
+    rules = await load_active_rules(conn)
+    tools = await layer.load_tools(conn)
     if cfg.get("rules_override") is not None:
         rules = [Rule.from_row(r) for r in cfg["rules_override"]]
-    return TurnContext(tenant_id, conversation_id, turn_id, cfg, version, ModelGateway(cfg.get("models")),
-                       rules, tools, emit, is_test, inject or {})
+    return TurnContext(tenant_id, conv["id"], turn_id, cfg, version, ModelGateway(cfg.get("models")),
+                       rules, tools, _never_raises(emit), conv["is_test"], inject or {})
+
+
+def _never_raises(emit: Emit) -> Emit:
+    """The live connection is a courtesy; losing it must not change what happens to the turn."""
+    async def send(event: dict) -> None:
+        try:
+            await emit(event)
+        except Exception:  # noqa: BLE001
+            log.warning("live update not delivered", exc_info=True)
+    return send
 
 
 async def _history(conn: AsyncConnection, conversation_id, exclude=None, limit: int = 12) -> list[dict]:
@@ -282,10 +315,19 @@ async def _run(ctx: TurnContext, state: dict) -> TurnResult:
             state["escalation"] = {"code": "model_unavailable", "reason": str(e)[:300]}
             trace.update(kind="error", summary="Every configured model failed; failing closed")
             nxt = "escalate"
+        except Exception as e:  # noqa: BLE001 - fail closed: a person takes over, and the trail says why
+            if step == "escalate":
+                raise  # nothing safer is left; the turn stays 'running' and is picked up again
+            log.exception("step %s failed in turn %s", step, ctx.turn_id)
+            state["escalation"] = {"code": "internal_error", "reason": f"Step {step} failed: {type(e).__name__}"}
+            trace.update(kind="error", summary=f"Step {step} failed; a person takes over",
+                         output={"error": f"{type(e).__name__}: {e}"[:500]})
+            nxt = "escalate"
         state["steps"] += 1
         state["next"] = nxt
         latency = int((time.perf_counter() - t0) * 1000)
-        await _checkpoint(ctx, state, step, state["steps"], trace=trace, latency=latency)
+        async with ctx.tx() as conn:
+            await _checkpoint(conn, ctx, state, step, state["steps"], trace=trace, latency=latency)
         if ctx.inject.get("crash_after") == step:
             raise SimulatedCrash(f"simulated crash after {step}")
     return _result_from_state(ctx.turn_id, ctx.conversation_id, state)
@@ -302,25 +344,24 @@ def _result_from_state(turn_id, conversation_id, state: dict) -> TurnResult:
     )
 
 
-async def _checkpoint(ctx: TurnContext, state: dict, step: str, index: int, *, trace: dict | None = None,
-                      latency: int = 0) -> None:
-    async with ctx.tx() as conn:
+async def _checkpoint(conn: AsyncConnection, ctx: TurnContext, state: dict, step: str, index: int, *,
+                      trace: dict | None = None, latency: int = 0) -> None:
+    await conn.execute("""
+        insert into checkpoints (tenant_id, conversation_id, customer_id, turn_id, step_index, step, next_step, state)
+        values (%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (ctx.tenant_id, ctx.conversation_id, state.get("customer_id"), ctx.turn_id, index, step,
+         state.get("next"), Jsonb(state)))
+    if trace is not None:
+        tin, tout = trace["tokens"]
         await conn.execute("""
-            insert into checkpoints (tenant_id, conversation_id, customer_id, turn_id, step_index, step, next_step, state)
-            values (%s,%s,%s,%s,%s,%s,%s,%s)""",
+            insert into turn_traces (tenant_id, conversation_id, customer_id, turn_id, seq, step, kind, summary,
+              model, input, output, latency_ms, input_tokens, output_tokens, cost_usd)
+            values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (ctx.tenant_id, ctx.conversation_id, state.get("customer_id"), ctx.turn_id, index, step,
-             state.get("next"), Jsonb(state)))
-        if trace is not None:
-            tin, tout = trace["tokens"]
-            await conn.execute("""
-                insert into turn_traces (tenant_id, conversation_id, customer_id, turn_id, seq, step, kind, summary,
-                  model, input, output, latency_ms, input_tokens, output_tokens, cost_usd)
-                values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (ctx.tenant_id, ctx.conversation_id, state.get("customer_id"), ctx.turn_id, index, step,
-                 trace["kind"], trace["summary"], trace["model"], Jsonb(mask_obj(trace["input"])),
-                 Jsonb(mask_obj(trace["output"])), latency, tin, tout, trace["cost"]))
-            await conn.execute("update turns set steps=%s, cost_usd=cost_usd+%s where id=%s",
-                               (index, trace["cost"], ctx.turn_id))
+             trace["kind"], trace["summary"], trace["model"], Jsonb(mask_obj(trace["input"])),
+             Jsonb(mask_obj(trace["output"])), latency, tin, tout, trace["cost"]))
+        await conn.execute("update turns set steps=%s, cost_usd=cost_usd+%s where id=%s",
+                           (index, trace["cost"], ctx.turn_id))
 
 
 def _account(state: dict, trace: dict, res: ModelResult) -> None:
@@ -799,10 +840,22 @@ async def step_reply_rules(ctx: TurnContext, state: dict, trace: dict) -> str:
 
 async def _finish(ctx: TurnContext, state: dict, *, text: str, action: str, verdict: str | None,
                   status: str, conv_status: str, citations: list[dict] | None = None,
-                  extra_meta: dict | None = None) -> None:
+                  extra_meta: dict | None = None, handoff: dict | None = None) -> None:
+    """Store the reply, close the turn and queue delivery in one transaction. Does nothing the second time."""
     latency = int((time.time() - state["t0"]) * 1000)
     citations = citations or []
     async with ctx.tx() as conn:
+        turn = await fetch_one(conn, "select status, reply_message_id from turns where id=%s for update", (ctx.turn_id,))
+        if turn["status"] != "running":  # a process died right after sending; the customer has this reply
+            sent = await fetch_one(conn, "select content, metadata from messages where id=%s", (turn["reply_message_id"],))
+            meta = sent["metadata"] if sent else {}
+            state["final"] = {"text": sent["content"] if sent else "", "action": meta.get("action", action),
+                              "verdict": meta.get("verdict"), "status": turn["status"],
+                              "citations": meta.get("citations", []), "latency_ms": latency,
+                              "message_id": str(turn["reply_message_id"])}
+            return
+        if handoff:
+            await _hand_off(conn, ctx, handoff)
         conv = await fetch_one(conn, "select customer_id from conversations where id=%s", (ctx.conversation_id,))
         cid = conv["customer_id"]
         m = await fetch_one(conn, """
@@ -868,24 +921,27 @@ async def step_blocked(ctx: TurnContext, state: dict, trace: dict) -> str | None
     return None
 
 
+async def _hand_off(conn: AsyncConnection, ctx: TurnContext, esc: dict) -> None:
+    cfg = ctx.config.get("handoff", {})
+    transcript = await fetch_all(conn, "select role, content, created_at from messages where conversation_id=%s "
+                                       "order by created_at", (ctx.conversation_id,))
+    conv = await fetch_one(conn, "select customer_id from conversations where id=%s", (ctx.conversation_id,))
+    h = await fetch_one(conn, """
+        insert into handoffs (tenant_id, conversation_id, customer_id, reason_code, reason, transcript, destination)
+        values (%s,%s,%s,%s,%s,%s,%s) returning id""",
+        (ctx.tenant_id, ctx.conversation_id, conv["customer_id"], esc["code"], esc["reason"],
+         Jsonb(transcript), cfg.get("destination", "help desk queue")))
+    if not ctx.is_test:
+        await enqueue(conn, ctx.tenant_id, "deliver_handoff",
+                      {"handoff_id": str(h["id"]), "webhook_url": cfg.get("webhook_url")})
+
+
 async def step_escalate(ctx: TurnContext, state: dict, trace: dict) -> str | None:
     esc = state.get("escalation") or {"code": "unknown", "reason": "Escalated"}
     dest = ctx.config.get("handoff", {}).get("destination", "help desk queue")
-    async with ctx.tx() as conn:
-        transcript = await fetch_all(conn, "select role, content, created_at from messages where conversation_id=%s "
-                                           "order by created_at", (ctx.conversation_id,))
-        conv = await fetch_one(conn, "select customer_id from conversations where id=%s", (ctx.conversation_id,))
-        h = await fetch_one(conn, """
-            insert into handoffs (tenant_id, conversation_id, customer_id, reason_code, reason, transcript, destination)
-            values (%s,%s,%s,%s,%s,%s,%s) returning id""",
-            (ctx.tenant_id, ctx.conversation_id, conv["customer_id"], esc["code"], esc["reason"],
-             Jsonb(transcript), dest))
-        if not ctx.is_test:
-            await enqueue(conn, ctx.tenant_id, "deliver_handoff",
-                          {"handoff_id": str(h["id"]), "webhook_url": ctx.config.get("handoff", {}).get("webhook_url")})
     state["pending_action"] = None
     await _finish(ctx, state, text=state.get("escalation_text") or ESCALATION_MESSAGE, action="escalate", verdict=(state.get("review") or {}).get("verdict"),
-                  status="escalated", conv_status="escalated", extra_meta={"escalation": esc})
+                  status="escalated", conv_status="escalated", extra_meta={"escalation": esc}, handoff=esc)
     trace.update(kind="escalation", summary=f"Escalated to {dest}: {esc['code']}", output=esc)
     return None
 

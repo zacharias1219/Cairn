@@ -20,6 +20,14 @@ from cairn.jobs.registry import job
 Sender = Callable[[uuid.UUID, dict, dict], Awaitable[None]]
 _SENDERS: dict[str, Sender] = {}
 
+# Set by the process that holds the customers' live connections: conversation id -> event emitter.
+LIVE: Callable[[str], Callable[[dict], Awaitable[None]]] | None = None
+
+
+def live(conversation_id: uuid.UUID | str) -> Callable[[dict], Awaitable[None]] | None:
+    """Where to push events for a conversation nobody is waiting on (a resumed turn, a person's reply)."""
+    return LIVE(str(conversation_id)) if LIVE else None
+
 
 def sender(channel: str):
     def register(fn: Sender) -> Sender:

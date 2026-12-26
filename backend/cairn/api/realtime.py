@@ -11,6 +11,7 @@ from collections import defaultdict
 
 from fastapi import WebSocket
 
+from cairn.channels import delivery
 from cairn.memory import store as memory_store
 
 
@@ -78,3 +79,4 @@ async def stream_reply(hub: Hub, conversation_id: str, event: dict) -> None:
 
 hub = Hub()
 memory_store.CACHE_HOOKS.append(hub.forget)
+delivery.LIVE = hub.emitter
