@@ -318,28 +318,48 @@ async def execute_approved(
         call = await fetch_one(tx, "select * from tool_calls where id=%s", (call_id,))
         spec = (await load_tools(tx)).get(call["tool_name"])
         if spec is None and call["status"] == "approved":
-            error = f"{call['tool_name']} is switched off"
-            await tx.execute("update tool_calls set status='refused', error=%s, completed_at=now() where id=%s",
-                             (error, call_id))
-            return ToolOutcome("refused", str(call_id), error=error, reason="tool_unavailable")
-    if call["status"] == "succeeded":
-        return ToolOutcome("succeeded", str(call_id), output=call["output"], deduplicated=True)
-    if spec is None or not call["approver_label"] or call["status"] not in ("approved", *IN_DOUBT):
-        return ToolOutcome("unknown" if call["status"] in IN_DOUBT else "refused", str(call_id),
-                           error=call["error"] or f"the call is {call['status']}", reason="not_runnable")
-    args = call["input"]
-    async with _one_at_a_time(tenant_id, spec, args, call["idempotency_key"]):
+            return await _withdraw(tx, call_id, ToolOutcome(
+                "refused", error=f"{call['tool_name']} is switched off", reason="tool_unavailable"))
+    if spec is None:
+        return ToolOutcome("unknown" if call["status"] in IN_DOUBT else call["status"], str(call_id), output=call["output"], error=call["error"])
+    args, key = call["input"], call["idempotency_key"]
+    async with _one_at_a_time(tenant_id, spec, args, key):
+        async with tenant_tx(tenant_id) as tx:
+            call = await fetch_one(tx, "select * from tool_calls where id=%s", (call_id,))
+        if not call["approver_label"] or call["status"] not in ("approved", *IN_DOUBT):
+            return ToolOutcome(call["status"], str(call_id), output=call["output"], error=call["error"],
+                               deduplicated=True)
         if call["status"] == "approved":  # once it has been sent, only the same key can tell us how it ended
-            judged = await _judge(tenant_id, spec, args, rules=rules, rule_context=rule_context, ids=ids,
-                                  key=call["idempotency_key"], source=call["source"], transport_for=transport_for)
+            judged = await _judge(tenant_id, spec, args, rules=rules, rule_context=rule_context, ids=ids, key=key,
+                                  source=call["source"], transport_for=transport_for)
             if isinstance(judged, ToolOutcome):
                 async with tenant_tx(tenant_id) as tx:
-                    await tx.execute("update tool_calls set status='refused', error=%s, completed_at=now() "
-                                     "where id=%s", (judged.error, call_id))
-                judged.call_id = str(call_id)
-                return judged
-        return await _run(tenant_id, spec, args, key=call["idempotency_key"], ids=ids, source=call["source"],
-                          transport_for=transport_for)
+                    return await _withdraw(tx, call_id, judged)
+        return await _run(tenant_id, spec, args, key=key, ids=ids, source=call["source"], transport_for=transport_for)
+
+
+async def _withdraw(conn: AsyncConnection, call_id, out: ToolOutcome) -> ToolOutcome:
+    """An approved call that no longer may run ends as refused, with the reason on its own row."""
+    await conn.execute("update tool_calls set status='refused', error=%s, completed_at=now() where id=%s",
+                       (out.error, call_id))
+    out.call_id = str(call_id)
+    return out
+
+
+async def settle(tenant_id: uuid.UUID, call_id: uuid.UUID | str) -> ToolOutcome | None:
+    """Find out how a call ended whose process died while it was out. The rules already allowed it."""
+    async with tenant_tx(tenant_id) as tx:
+        call = await fetch_one(tx, "select * from tool_calls where id=%s", (call_id,))
+        row = await fetch_one(tx, "select * from tools where name=%s", (call["tool_name"],))
+    if row is None:
+        return None
+    spec, key = ToolSpec.from_row(row), call["idempotency_key"]
+    async with _one_at_a_time(tenant_id, spec, call["input"], key):
+        async with tenant_tx(tenant_id) as tx:
+            call = await fetch_one(tx, "select * from tool_calls where id=%s", (call_id,))
+        if call["status"] != "executing":
+            return None
+        return await _run(tenant_id, spec, call["input"], key=key, ids={}, source=call["source"], transport_for=_live)
 
 
 async def _run(tenant_id, spec: ToolSpec, args: dict, *, key: str, ids: dict, source: str,
