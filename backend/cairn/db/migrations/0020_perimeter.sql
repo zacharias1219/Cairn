@@ -43,3 +43,10 @@ alter table outbox_emails
   add unique (tenant_id, reply_to);
 update outbox_emails set status = 'not_configured', error = 'Written before outgoing email existed' where sent_at is null;
 create index on outbox_emails (tenant_id, message_id);
+
+-- delivery_status is queued, delivered, failed or "not configured".
+alter table handoffs
+  add column attempts int not null default 0,
+  add column error text,
+  add column external_ref text,
+  add column delivered_at timestamptz;

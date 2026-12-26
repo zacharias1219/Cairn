@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     session_ttl_hours: int = 12
     cookie_secure: bool = False
 
+    # Internal hosts that webhooks and tool servers may use (comma separated). Others must be public https.
+    outbound_allow_hosts: str = ""
+
     # smtps://user:password@host or smtp://user:password@host:587 (STARTTLS required).
     smtp_url: str | None = None
 

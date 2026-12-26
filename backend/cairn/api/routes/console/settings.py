@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -12,6 +13,8 @@ from cairn.api.deps import ALL_SCOPES, Principal, admin, audit, person_admin, vi
 from cairn.channels import smtp
 from cairn.config import get_settings
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx
+from cairn.jobs import handoff
+from cairn.security import outbound, vault
 from cairn.security.crypto import hash_password_async, random_token, sha256
 
 router = APIRouter()
@@ -122,6 +125,69 @@ async def email_dkim(body: DkimBody, p: Principal = Depends(admin)):
             info = await smtp.dkim_info(conn)
             await audit(conn, p, "settings.dkim_key", "tenant", {"domain": info["domain"], "selector": info["selector"]})
     return info
+
+
+# --------------------------------------------------------------- help desk
+
+async def _handoff_settings(conn, p: Principal) -> dict:
+    cfg = await handoff.settings(conn, p.tenant_id)
+    counts = await fetch_all(conn, """
+        select h.delivery_status as status, count(*) as n from handoffs h join conversations c on c.id = h.conversation_id
+        where h.created_at > now() - interval '30 days' and not c.is_test group by 1""")
+    last = await fetch_one(conn, "select error, created_at from handoffs where error is not null "
+                                 "order by created_at desc limit 1")
+    return {"type": cfg["type"], "url": cfg.get("url"), "subdomain": cfg.get("subdomain"),
+            "has_token": cfg["type"] == "zendesk", "deliveries": {c["status"]: c["n"] for c in counts}, "last_error": last}
+
+
+class NoDesk(BaseModel):
+    type: Literal["none"]
+
+
+class WebhookDesk(BaseModel):
+    type: Literal["webhook"]
+    url: str = Field(max_length=2000)
+    rotate_secret: bool = False
+
+
+class ZendeskDesk(BaseModel):
+    type: Literal["zendesk"]
+    subdomain: str = Field(pattern="^[a-z0-9][a-z0-9-]{0,62}$")
+    token: str | None = Field(default=None, min_length=8, max_length=4000, pattern=r"^[\x21-\x7e]+$")
+
+
+@router.get("/settings/handoff")
+async def handoff_get(p: Principal = Depends(viewer)):
+    async with tenant_tx(p.tenant_id) as conn:
+        return await _handoff_settings(conn, p)
+
+
+@router.put("/settings/handoff")
+async def handoff_put(body: Annotated[NoDesk | WebhookDesk | ZendeskDesk, Field(discriminator="type")],
+                      p: Principal = Depends(admin)):
+    """Where conversations go when a person must take over. A new webhook's signing secret is returned once."""
+    if body.type == "webhook":
+        try:
+            await outbound.check(body.url)
+        except httpx.TransportError as e:
+            raise HTTPException(422, str(e)) from e
+    shown = {}
+    cfg = body.model_dump(include={"type", "url", "subdomain"})
+    async with tenant_tx(p.tenant_id) as conn:
+        same = await handoff.settings(conn, p.tenant_id) == cfg
+        if body.type == "none":
+            await vault.forget(conn, "handoff")
+        elif body.type == "webhook" and (body.rotate_secret or not same):
+            shown = {"signing_secret": random_token("whsec", 32)}
+            await vault.put(conn, p.tenant_id, "handoff", shown["signing_secret"].encode())
+        elif body.type == "zendesk" and body.token:
+            await vault.put(conn, p.tenant_id, "handoff", body.token.encode())
+        elif body.type == "zendesk" and not same:  # a stored token only ever goes to the account it was given for
+            raise HTTPException(422, "enter the access token for this Zendesk account")
+        await conn.execute("update tenants set settings = settings || %s where id=%s",
+                           (Jsonb({"handoff": cfg}), p.tenant_id))
+        await audit(conn, p, "settings.handoff", "tenant", cfg)
+        return {**await _handoff_settings(conn, p), **shown}
 
 
 class UserBody(BaseModel):
