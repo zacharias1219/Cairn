@@ -85,19 +85,26 @@ def read_session(token: str) -> dict[str, Any] | None:
 IDENTITY_TTL = 12 * 3600
 
 
-def identity_signature(secret: str, email: str, issued_at: int) -> str:
+def identity_signature(secret: str, email: str, issued_at: int, *, customer_id: str | None = None,
+                       phone: str | None = None) -> str:
     """HMAC a business computes on its server to vouch for a signed-in customer.
 
-    The recipe merchants copy (README, "Add the chat"): hex HMAC-SHA256 of
-    ``"<unix seconds>:<lowercase email>"`` with the tenant's identity secret.
+    The recipe merchants copy (README, "Add the chat"): hex HMAC-SHA256 with the
+    tenant's identity secret of ``"<unix seconds>:<lowercase email>"``, plus
+    ``":<customer id>:<phone>"`` when either is given (an absent one is empty).
     """
-    return hmac.new(secret.encode(), f"{issued_at}:{email.lower()}".encode(), hashlib.sha256).hexdigest()
+    text = f"{issued_at}:{email.lower()}"
+    if customer_id or phone:
+        text += f":{customer_id or ''}:{phone or ''}"
+    return hmac.new(secret.encode(), text.encode(), hashlib.sha256).hexdigest()
 
 
-def check_identity(secret: str, email: str, issued_at: int | None, signature: str | None) -> str:
+def check_identity(secret: str, email: str, issued_at: int | None, signature: str | None, *,
+                   customer_id: str | None = None, phone: str | None = None) -> str:
     """"verified", "expired" or "invalid"."""
     if issued_at is None or not hmac.compare_digest(
-            identity_signature(secret, email, issued_at).encode(), (signature or "").encode()):
+            identity_signature(secret, email, issued_at, customer_id=customer_id, phone=phone).encode(),
+            (signature or "").encode()):
         return "invalid"
     age = time.time() - issued_at
     return "verified" if -300 <= age <= IDENTITY_TTL else "expired"

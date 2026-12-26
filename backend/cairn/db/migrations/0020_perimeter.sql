@@ -62,3 +62,19 @@ returns table (id uuid, name text, is_demo boolean)
 language sql security definer set search_path = public stable as $$
   select id, name, is_demo from tenants where slug = p_slug
 $$;
+
+-- Merging two records of one person moves their trail to the kept record. With cairn.merge = 'on'
+-- a trail row may change its customer_id; every other column must stay as it was written.
+create or replace function cairn_trail_guard() returns trigger
+language plpgsql as $$
+begin
+  -- The trail is append-only. Erasure (F7) runs with cairn.erasure = 'on' inside its own transaction.
+  if coalesce(current_setting('cairn.erasure', true), '') = 'on' then
+    return case when tg_op = 'DELETE' then old else new end;
+  end if;
+  if tg_op = 'UPDATE' and coalesce(current_setting('cairn.merge', true), '') = 'on'
+     and to_jsonb(new) - 'customer_id' = to_jsonb(old) - 'customer_id' then
+    return new;
+  end if;
+  raise exception 'trail tables are append-only (%.%)', tg_table_name, tg_op;
+end $$;

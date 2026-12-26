@@ -120,6 +120,11 @@ def cairn_tag(key, secret, email, name):
             f'data-name="{html.escape(name)}" data-issued-at="{at}" data-signature="{sig}"></script>')
 ```
 
+To also vouch for your own customer number or a phone (`data-customer-id`, `data-phone`), sign
+`<unix seconds>:<email>:<customer id>:<phone>`, leaving an absent one empty. Cairn then keeps one record for that
+person across channels, and joins earlier records the signature proves are theirs. Settings decide which details
+identify a person, and which count most.
+
 A signature works for 12 hours, so render the tag per page view and never cache it for other people. An expired or wrong
 signature gives an anonymous chat. When a different person (or nobody) is signed in, the stored chat ends and a new one
 starts. Single-page apps can call `Cairn.identify({ email, name, issued_at, signature })` after sign-in and

@@ -13,7 +13,7 @@
 
 import { STYLES } from "./styles";
 
-type Customer = { email: string; name?: string; issued_at: number; signature: string };
+type Customer = { email: string; name?: string; customer_id?: string; phone?: string; issued_at: number; signature: string };
 type Settings = { key: string; api: string; customer: Customer | null; open: boolean };
 
 /** Everything the widget needs is on its own script tag. */
@@ -24,7 +24,7 @@ function settings(tag: HTMLScriptElement | null): Settings | null {
     key: d.key,
     api: (d.api || new URL(tag.src, location.href).origin).replace(/\/$/, ""),
     customer: d.email && d.signature
-      ? { email: d.email, name: d.name, issued_at: Number(d.issuedAt), signature: d.signature }
+      ? { email: d.email, name: d.name, customer_id: d.customerId, phone: d.phone, issued_at: Number(d.issuedAt), signature: d.signature }
       : null,
     open: d.open === "true",
   };

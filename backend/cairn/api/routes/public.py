@@ -45,8 +45,11 @@ async def _tenant_by_key(key: str) -> dict:
 
 
 class IdentifyBody(BaseModel):
-    email: str | None = Field(default=None, max_length=320)
+    # No ":" anywhere: it separates the parts of the signed text, and moving it would move the claim.
+    email: str | None = Field(default=None, max_length=320, pattern="^[^:]*$")
     name: str | None = Field(default=None, max_length=200)
+    customer_id: str | None = Field(default=None, max_length=200, pattern="^[^:]*$")
+    phone: str | None = Field(default=None, max_length=50, pattern="^[^:]*$")
     issued_at: int | None = None
     signature: str | None = Field(default=None, max_length=200)
 
@@ -101,10 +104,11 @@ async def chat_session(body: SessionBody, request: Request):
     identity, ref = "none", None
     if body.customer and body.customer.email:
         c = body.customer
-        identity = check_identity(t["identity_secret"], c.email, c.issued_at, c.signature)
+        identity = check_identity(t["identity_secret"], c.email, c.issued_at, c.signature,
+                                  customer_id=c.customer_id, phone=c.phone)
         # Only a verified identity links the chat to a customer record and its memory.
         if identity == "verified":
-            ref = CustomerRef(email=c.email.lower(), name=c.name, verified=True)
+            ref = CustomerRef(email=c.email.lower(), name=c.name, crm_id=c.customer_id, phone=c.phone, verified=True)
     verified = ref is not None
     if body.session_token and (resumed := await _resume(tid, body.session_token, ref)):
         return {**resumed, "session_token": body.session_token, "verified": verified, "identity": identity}

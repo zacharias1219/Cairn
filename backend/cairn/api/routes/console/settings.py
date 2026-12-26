@@ -7,10 +7,11 @@ from typing import Annotated, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from cairn.api.deps import ALL_SCOPES, Principal, admin, audit, person_admin, viewer
 from cairn.channels import smtp
+from cairn.channels.identity import IDENTITY_KEYS
 from cairn.config import get_settings
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx
 from cairn.jobs import handoff
@@ -34,6 +35,15 @@ class TenantSettings(BaseModel):
     retention_days: int | None = Field(default=None, ge=7, le=3650)
     monthly_cap_usd: float | None = None
     plan: str | None = Field(default=None, pattern="^(pilot|growth|scale)$")
+    # Which details identify a customer, strongest first (cairn.channels.identity).
+    identity_keys: list[Literal[IDENTITY_KEYS]] | None = None
+
+    @field_validator("identity_keys")
+    @classmethod
+    def _identity_keys(cls, v):
+        if v is not None and ("email" not in v or len(set(v)) != len(v)):
+            raise ValueError("list each key once; email must be one of them")
+        return v
 
 
 @router.patch("/settings")
