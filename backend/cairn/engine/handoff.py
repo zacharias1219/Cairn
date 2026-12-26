@@ -48,9 +48,10 @@ async def release(tenant_id: uuid.UUID, conversation_id: uuid.UUID, user: str = 
         if conv["status"] != "escalated":
             raise HandoffError("this conversation is not with the team")
         status = "awaiting_approval" if (conv["state"] or {}).get("pending_approval") else "active"
-        # What the AI was waiting for before the handover has gone stale.
+        # What the AI was waiting for before the handover has gone stale. A person looked at the
+        # conversation, so its step and cost limits start again; otherwise it would come straight back.
         await conn.execute("update conversations set status=%s, state = state - 'hold_notice' - 'awaiting' "
-                           "- 'pending_action' where id=%s", (status, conversation_id))
+                           "- 'pending_action' - 'conversation_steps' - 'cost_usd' where id=%s", (status, conversation_id))
         await _audit(conn, tenant_id, actor_id, user, "conversation.release", conversation_id, {})
     return {"conversation_id": str(conversation_id), "status": status}
 

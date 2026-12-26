@@ -122,24 +122,46 @@ _POLICY_WORDS = {"refund", "return", "ship", "shipping", "deliver", "warranty", 
                  "week", "business", "fee", "free", "cancel", "subscription", "credit", "charge", "price"}
 
 
-def check_claim_support(draft: str, sources: list[str], requires: bool) -> Check:
-    if not requires or not sources:
-        return Check("claim_support", True, detail="Not a knowledge answer")
-    src_tokens = [set(tokens(s)) for s in sources]
+# A sentence that states what the business does or allows in general, as opposed to news about one order.
+_THINGS = (r"(?:orders|returns?|refunds|items?|purchases?|products?|exchanges?|repairs?|cancell?ations?|shipping|"
+           r"delivery|warranty|subscriptions|memberships|packs?|tents?|jackets?|damage)")
+_POLICY_CLAIM = re.compile(
+    r"\bwe (?:(?:will|can|do|also|always|never|happily|gladly) ){0,2}"
+    r"(?:accept|offer|cover|pay|allow|provide|replace|honou?r|refund|repair|waive|match|ship)\b"
+    rf"|\b(?:all|any|every|each)(?: \w+){{0,2}} {_THINGS}\b"
+    rf"|\b{_THINGS}(?: \w+){{0,2}} (?:is|are|can be|may be|must be|takes?|costs?|covers?|lasts?|has|have|comes?)\b"
+    r"|\byou (?:can|may|could)(?: \w+){0,2} (?:return|exchange|cancel|claim)\b.{0,80}"
+    r"\b(?:any ?time|whenever|within|free|forever|used|worn|damaged|no questions)\b"
+    r"|\bno questions asked\b", re.I)
+# Words that turn a policy into a promise. The source has to make the same promise.
+_ABSOLUTE = re.compile(r"\b(?:always|never|forever|lifetime|for life|unlimited|free|whenever|any ?time|no questions)\b", re.I)
+
+
+def check_claim_support(draft: str, sources: list[str], requires: bool, evidence: list[str] | None = None) -> Check:
+    """Policy may only be stated as the evidence states it, whatever the customer asked about.
+
+    ``evidence`` is everything besides the sources that may back a statement: tool
+    results, the business's own rule messages, and replies already sent. What the
+    customer wrote is not evidence.
+    """
+    backing = [(set(tokens(s)), s) for s in [*sources, *(evidence or [])]]
+    knowledge_answer = requires and bool(sources)
     weak = []
     for sent in re.split(r"(?<=[.!?])\s+", draft or ""):
         st = set(tokens(sent))
-        if len(st) < 6 or not (st & _POLICY_WORDS):
-            continue
-        best = max((len(st & s) / len(st) for s in src_tokens), default=0)
-        if best < 0.3:
-            weak.append(sent.strip())
+        if _POLICY_CLAIM.search(sent):
+            promises = {a.lower() for a in _ABSOLUTE.findall(sent)}
+            if not any(len(st & t) >= 0.5 * len(st) and all(p in text.lower() for p in promises) for t, text in backing):
+                weak.append(sent.strip())
+        elif knowledge_answer and len(st) >= 6 and st & _POLICY_WORDS:
+            if max(len(st & t) / len(st) for t, _ in backing[:len(sources)]) < 0.3:
+                weak.append(sent.strip())
     if weak:
         return Check("claim_support", False, "revise", "ungrounded_claim",
                      f"{len(weak)} policy statement(s) are not supported by the retrieved sources",
                      feedback="Only state policy that the cited sources say. Remove: " + " | ".join(weak[:2]),
                      evidence=weak)
-    return Check("claim_support", True, detail="Policy statements overlap their sources")
+    return Check("claim_support", True, detail="Policy statements match the evidence")
 
 
 ACTION_CLAIMS = {
@@ -160,6 +182,33 @@ def check_action_claims(draft: str, succeeded_tools: set[str]) -> Check:
                      "Claims an action that no successful tool call backs: " + ", ".join(fabricated),
                      evidence=fabricated)
     return Check("action_claims", True, detail="Every claimed action matches a successful tool call")
+
+
+def check_action_untainted(injection: list[str]) -> Check:
+    if injection:
+        return Check("action_untainted", False, "escalate", "injection_action",
+                     "An action proposed right after an attempt to instruct the agent needs a person",
+                     evidence=injection)
+    return Check("action_untainted", True, detail="No attempt to instruct the agent")
+
+
+def check_action_requested(args: dict, said: str, records: str) -> Check:
+    """Every order, account, address or amount in an action comes from the customer or the records."""
+    known, figures = f" {_plain(said)} | {_plain(records)} ", numbers_in(said) | numbers_in(records)
+    foreign = []
+    for name, value in args.items():
+        if name == "reason" or value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            ok = _norm_num(str(value)) in figures
+        else:
+            ok = f" {_plain(str(value))} " in known
+        if not ok:
+            foreign.append(name)
+    if foreign:
+        return Check("action_requested", False, "escalate", "action_not_requested",
+                     "The action uses values nobody gave: " + ", ".join(foreign), evidence=foreign)
+    return Check("action_requested", True, detail="Every value comes from the customer or the records")
 
 
 def _plain(text: str) -> str:

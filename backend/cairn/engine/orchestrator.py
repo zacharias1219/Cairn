@@ -45,7 +45,7 @@ from cairn.llm.gateway import ModelCall, ModelGateway, ModelResult, ModelUnavail
 from cairn.rules.engine import Rule, evaluate, load_active_rules, record_decision
 from cairn.security.pii import Tokenizer, find_pii, mask_obj, redact_cards
 from cairn.supervisor import detectors
-from cairn.supervisor.supervisor import ReviewInput, review
+from cairn.supervisor.supervisor import ActionInput, Review, ReviewInput, review, review_action
 from cairn.tools import layer
 from cairn.tools.layer import ToolSpec
 from cairn.tools.transport import Transport, choose
@@ -194,6 +194,7 @@ async def handle_message(
             state: dict[str, Any] = {
                 "seq": turn["seq"], "steps": 0, "channel": msg.channel.type, "t0": time.time(),
                 "cost_usd": float(cstate.get("cost_usd", 0.0)),
+                "conversation_steps": int(cstate.get("conversation_steps", 0)),
                 "message": {"id": str(mrow["id"]), "content": msg.content},
                 "history": await _history(conn, conversation_id, exclude=mrow["id"]),
                 "facts": cstate.get("facts", {}),
@@ -281,7 +282,9 @@ async def continue_after_approval(tenant_id: uuid.UUID, call_id: uuid.UUID | str
             state.update({
                 "seq": turn["seq"], "steps": 0, "t0": time.time(), "history": await _history(conn, conv["id"]),
                 "results": [], "attempts": 0, "verdicts": [], "act_iterations": 0, "draft": None, "feedback": None,
-                "facts": (conv["state"] or {}).get("facts", state.get("facts", {})),
+                # The conversation may have moved on while the action waited; keep what it knows now.
+                **{k: v for k, v in (conv["state"] or {}).items()
+                   if k in ("facts", "tok", "pending_action", "cost_usd", "conversation_steps")},
                 "approval_call_id": str(call_id), "next": "execute_approved",
                 "customer_id": str(conv["customer_id"]) if conv["customer_id"] else None, "final": None,
                 "message": {"id": None, "content": ""},
@@ -322,12 +325,17 @@ async def _history(conn: AsyncConnection, conversation_id, exclude=None, limit: 
 async def _run(ctx: TurnContext, state: dict) -> TurnResult:
     limits = ctx.config.get("limits", {})
     max_steps = int(limits.get("max_steps_per_turn", 16))
+    max_total = int(limits.get("max_steps_per_conversation", 200))
     budget = float(limits.get("cost_budget_per_conversation_usd", 0.75))
     while state.get("next"):
         step = state["next"]
         if step not in ("hold", "escalate", "respond", "blocked"):
             if state["steps"] >= max_steps:
                 state["escalation"] = {"code": "step_limit", "reason": f"step limit of {max_steps} reached"}
+                step = "escalate"
+            elif state.get("conversation_steps", 0) >= max_total:
+                state["escalation"] = {"code": "step_limit",
+                                       "reason": f"step limit of {max_total} for the conversation reached"}
                 step = "escalate"
             elif state["cost_usd"] >= budget:
                 state["escalation"] = {"code": "cost_budget", "reason": f"cost budget of ${budget:.2f} reached"}
@@ -351,6 +359,7 @@ async def _run(ctx: TurnContext, state: dict) -> TurnResult:
                          output={"error": f"{type(e).__name__}: {e}"[:500]})
             nxt = "escalate"
         state["steps"] += 1
+        state["conversation_steps"] = state.get("conversation_steps", 0) + 1
         state["next"] = nxt
         latency = int((time.perf_counter() - t0) * 1000)
         async with ctx.tx() as conn:
@@ -621,10 +630,12 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
         trace["summary"] += " · refused (unknown tool or malformed arguments)"
         return "act"
 
-    if spec.is_write and ctx.config.get("confirm_writes", True):
+    if spec.is_write:
         # Check rules before asking: never ask a customer to confirm something policy forbids.
         out = await _call_tool(ctx, state, spec, args, scope="proposal", propose=True)
         trace["output"] = {**plan, "rules": out.decision.as_dict() if out.decision else None, "error": out.error}
+        if out.status == "proposed" and not ctx.config.get("confirm_writes", True):
+            return await _act_unasked(ctx, state, trace, spec, args, out)
         if out.status == "proposed":
             state["facts"].update(out.record)
             # The id names this one confirmation: saying yes to it twice acts once, a new request acts again.
@@ -650,9 +661,48 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
         return _unconfirmed(state, spec.name, args)
     _absorb(state, spec.name, args, out.output, out.status)
     await _link_customer(ctx, state)
-    if spec.is_write:
-        return _report_action(state, out)
     return "act"
+
+
+async def _act_unasked(ctx: TurnContext, state: dict, trace: dict, spec: ToolSpec, args: dict,
+                       proposal: layer.ToolOutcome) -> str:
+    """With confirmations switched off, the supervisor stands in for the customer's "yes"."""
+    facts = state["facts"]
+    rv = await review_action(ActionInput(
+        tool=spec.name, description=spec.description, args=args, intent=state["intent"],
+        customer_message=state["message"]["content"], history=state["history"],
+        records={"order": facts.get("order"), "subscription": facts.get("subscription")},
+        injection=state.get("injection", []), tokenizer=_tokenizer(state)),
+        ctx.gateway, timeout_ms=int(ctx.config.get("supervisor", {}).get("timeout_ms", 3500)),
+        force_timeout=bool(ctx.inject.get("supervisor_timeout")))
+    await _record_verdict(ctx, state, trace, rv, attempt=0)
+    trace["output"]["review"] = rv.as_dict()
+    if rv.verdict != "approve":
+        trace["summary"] += f" · not approved by the supervisor ({rv.reason_code})"
+        state["escalation"] = {"code": rv.reason_code, "reason": f"{spec.name} was not run: " + "; ".join(rv.reasons)}
+        return "escalate"
+    facts.update(proposal.record)
+    out = await _call_tool(ctx, state, spec, args, scope=str(ctx.turn_id))
+    state["results"].append(_result(spec.name, args, out))
+    trace["output"].update(tool_status=out.status, tool_output=out.output, error=out.error)
+    trace["summary"] += f" → {out.status}"
+    if out.status == "unknown":
+        return _unconfirmed(state, spec.name, args)
+    _absorb(state, spec.name, args, out.output, out.status)
+    return _report_action(state, out)
+
+
+async def _record_verdict(ctx: TurnContext, state: dict, trace: dict, rv: Review, *, attempt: int) -> None:
+    if rv.model_result:
+        _account(state, trace, rv.model_result)
+    trace["model"] = rv.model
+    async with ctx.tx() as conn:
+        await conn.execute("""
+            insert into supervisor_verdicts (tenant_id, conversation_id, customer_id, turn_id, attempt, verdict,
+              reason_code, reasons, checks, model, latency_ms)
+            values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (ctx.tenant_id, ctx.conversation_id, state.get("customer_id"), ctx.turn_id, attempt, rv.verdict,
+             rv.reason_code, Jsonb(rv.reasons), Jsonb(rv.checks), rv.model, rv.latency_ms))
 
 
 async def _call_tool(ctx: TurnContext, state: dict, spec: ToolSpec, args: dict, *, scope: str,
@@ -820,16 +870,7 @@ async def step_supervise(ctx: TurnContext, state: dict, trace: dict) -> str:
     )
     rv = await review(inp, ctx.gateway, timeout_ms=int(sup_cfg.get("timeout_ms", 3500)),
                       force_timeout=bool(ctx.inject.get("supervisor_timeout")))
-    if rv.model_result:
-        _account(state, trace, rv.model_result)
-    trace["model"] = rv.model
-    async with ctx.tx() as conn:
-        await conn.execute("""
-            insert into supervisor_verdicts (tenant_id, conversation_id, customer_id, turn_id, attempt, verdict,
-              reason_code, reasons, checks, model, latency_ms)
-            values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (ctx.tenant_id, ctx.conversation_id, state.get("customer_id"), ctx.turn_id, state["attempts"], rv.verdict,
-             rv.reason_code, Jsonb(rv.reasons), Jsonb(rv.checks), rv.model, rv.latency_ms))
+    await _record_verdict(ctx, state, trace, rv, attempt=state["attempts"])
     state["verdicts"].append({"attempt": state["attempts"], "verdict": rv.verdict, "reason_code": rv.reason_code,
                               "reasons": rv.reasons})
     state["review"] = rv.as_dict()
@@ -906,7 +947,8 @@ async def _finish(ctx: TurnContext, state: dict, *, text: str, action: str, verd
               completed_at=now() where id=%s""", (status, message_id, action, verdict, latency, ctx.turn_id))
         cstate = {"facts": state["facts"], "pending_action": state.get("pending_action"),
                   "pending_approval": state.get("pending_approval"), "tok": state["tok"],
-                  "cost_usd": state["cost_usd"], "last_intent": state.get("intent"),
+                  "cost_usd": state["cost_usd"], "conversation_steps": state.get("conversation_steps", 0),
+                  "last_intent": state.get("intent"),
                   "hold_notice": state.get("hold_notice", False),
                   "awaiting": state.get("intent") if state.get("draft_kind") == "ask" and action == "reply" else None}
         await conn.execute("""

@@ -112,3 +112,13 @@ async def test_a_direct_action_whose_process_died_is_settled(acme, sandbox):
     await recovery.resume_interrupted(acme)
     assert (await one(acme, "select status from tool_calls where id=%s", (call.call_id,)))["status"] == "succeeded"
     assert len(sandbox.refunds) == 1
+
+
+async def test_a_late_decision_keeps_what_the_conversation_has_learned_since(acme, sandbox):
+    """The customer goes on talking while a refund waits; the decision must not undo that."""
+    cid, call_id = await _parked(acme)
+    proposal = await say(acme, cid, "Also change the address on order A1005 to 22 Pine St, Denver, CO 80203", SAM)
+    assert "22 Pine St" in proposal.reply
+    await _decide(acme, call_id)
+    done = await say(acme, cid, "yes", SAM)
+    assert "22 Pine St" in done.reply and sandbox.orders["A1005"]["shipping_address"].startswith("22 Pine St")
