@@ -23,6 +23,9 @@ INTENTS = [
     "human_request", "greeting", "thanks", "complaint", "out_of_scope", "confirm_yes", "confirm_no",
 ]
 
+# Requests that need the customer's records or a change to them; the rest is answered from knowledge.
+ACT_INTENTS = {"order_status", "refund_request", "cancel_subscription", "change_address"}
+
 # ------------------------------------------------------------------ triage
 
 TRIAGE_SCHEMA = {

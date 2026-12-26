@@ -51,8 +51,6 @@ from cairn.tools.transport import Transport, choose
 
 Emit = Callable[[dict], Awaitable[None]]
 
-ACT_INTENTS = {"order_status", "refund_request", "cancel_subscription", "change_address"}
-
 STEP_LABELS = {
     "hold": "Passing your message to our team",
     "triage": "Understanding your request",
@@ -501,7 +499,7 @@ async def step_triage(ctx: TurnContext, state: dict, trace: dict) -> str:
         state["pending_action"] = None
         state["draft_kind"] = "declined_confirmation"
         return "draft"
-    if intent in ACT_INTENTS:
+    if intent in skills.ACT_INTENTS:
         return "act"
     return "retrieve"
 
@@ -533,7 +531,7 @@ async def _recall(ctx: TurnContext, conn: AsyncConnection, state: dict, q: str) 
     cid = state.get("customer_id")
     if not cid or not mem_cfg.get("enabled", True):
         return []
-    if state.get("intent") not in set(mem_cfg.get("workflows", list(ACT_INTENTS) + ["policy_question", "complaint"])):
+    if state.get("intent") not in mem_cfg.get("workflows", []):
         return []
     cust = await fetch_one(conn, "select memory_consent from customers where id=%s", (cid,))
     if not cust or not cust["memory_consent"]:
@@ -589,8 +587,7 @@ async def _link_customer(ctx: TurnContext, state: dict) -> None:
             insert into customers (tenant_id, email) values (%s, lower(%s))
             on conflict (tenant_id, email) do update set last_seen_at = now() returning id""", (ctx.tenant_id, email))
         cid = row["id"]
-        for table in ("conversations",):
-            await conn.execute(f"update {table} set customer_id=%s where id=%s", (cid, ctx.conversation_id))
+        await conn.execute("update conversations set customer_id=%s where id=%s", (cid, ctx.conversation_id))
         for table in ("messages", "turns", "checkpoints", "chat_sessions", "tool_calls"):
             await conn.execute(f"update {table} set customer_id=%s where conversation_id=%s and customer_id is null",
                                (cid, ctx.conversation_id))
@@ -814,7 +811,8 @@ def _draft_ctx(ctx: TurnContext, state: dict) -> dict:
         "customer_message": state["message"]["content"], "history": state["history"],
         "sources": state.get("sources") or [],
         "tool_results": visible_results(state["facts"], state.get("results") or []),
-        "facts": visible_facts(state["facts"]), "pending_action": state.get("pending_action") if state.get("draft_kind") == "confirm" else None,
+        "facts": visible_facts(state["facts"]),
+        "pending_action": state.get("pending_action") if state.get("draft_kind") == "confirm" else None,
         "action_result": state.get("action_result") if state.get("draft_kind") == "action_result" else None,
         "question": state.get("question") if state.get("draft_kind") == "ask" else None,
         "memory": state.get("memory") or [], "feedback": state.get("feedback"),
@@ -908,7 +906,7 @@ async def step_supervise(ctx: TurnContext, state: dict, trace: dict) -> str:
         return "draft"
     if rv.verdict == "block":
         state["block"] = {"reason_code": rv.reason_code, "reasons": rv.reasons}
-        if state.get("intent") in ACT_INTENTS:
+        if state.get("intent") in skills.ACT_INTENTS:
             state["escalation"] = {"code": f"blocked_{rv.reason_code}", "reason": "; ".join(rv.reasons)}
             return "escalate"
         return "blocked"
@@ -984,8 +982,8 @@ async def _finish(ctx: TurnContext, state: dict, *, text: str, action: str, verd
     state["final"] = {"text": text, "action": action, "verdict": verdict, "status": status,
                       "citations": citations, "latency_ms": latency, "message_id": message_id}
     # 'reply.done' with no text ends the turn on the customer's screen without an empty bubble.
-    await ctx.emit({"type": "reply" if text else "reply.done", "text": text, "action": action, "verdict": verdict, "citations": citations,
-                    "status": status, "message_id": message_id,
+    await ctx.emit({"type": "reply" if text else "reply.done", "text": text, "action": action, "verdict": verdict,
+                    "citations": citations, "status": status, "message_id": message_id,
                     "approval": state.get("pending_approval")})
 
 
@@ -1050,7 +1048,8 @@ async def step_escalate(ctx: TurnContext, state: dict, trace: dict) -> str | Non
     esc = state.get("escalation") or {"code": "unknown", "reason": "Escalated"}
     dest = ctx.config.get("handoff", {}).get("destination", "help desk queue")
     state["pending_action"] = None
-    await _finish(ctx, state, text=state.get("escalation_text") or ESCALATION_MESSAGE, action="escalate", verdict=(state.get("review") or {}).get("verdict"),
+    await _finish(ctx, state, text=state.get("escalation_text") or ESCALATION_MESSAGE, action="escalate",
+                  verdict=(state.get("review") or {}).get("verdict"),
                   status="escalated", conv_status="escalated", extra_meta={"escalation": esc}, handoff=esc)
     trace.update(kind="escalation", summary=f"Escalated to {dest}: {esc['code']}", output=esc)
     return None
