@@ -30,7 +30,7 @@ from typing import Any
 from psycopg import AsyncConnection
 
 from cairn.channels import delivery
-from cairn.channels.message import Message
+from cairn.channels.message import Attachment, Message
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx, vec
 from cairn.db.locks import exclusive
 from cairn.engine import skills
@@ -74,6 +74,8 @@ SAFE_DECLINE = ("I'm sorry, I can't help with that. I can help with orders, refu
 UNCONFIRMED_MESSAGE = ("I sent your request for {what}, but I haven't had confirmation back, so I can't tell you yet "
                        "whether it went through. I'm passing this to our team, who will check and get back to you "
                        "here. There's no need to ask again in the meantime.")
+READ_ONLY_MESSAGE = ("This connection only has permission to look things up, so I can't make that change here. "
+                     "Nothing has changed.")
 TOOL_OFF_MESSAGE = ("Your request was approved, but I can't complete it from here right now, so nothing has changed "
                     "yet. I'm passing it to our team to finish, and they'll update you here.")
 ESCALATION_MESSAGE = ("I'm bringing in a member of our team who can help with this. They'll see our whole "
@@ -97,6 +99,7 @@ class TurnContext:
     emit: Emit
     is_test: bool = False
     inject: dict = field(default_factory=dict)
+    can_write: bool = True
     transport_override: Transport | None = None  # replay answers tool calls from a recording
 
     def tx(self):
@@ -153,6 +156,17 @@ async def _open_turn(conn: AsyncConnection, tenant_id, conv: dict, config_versio
         (tenant_id, conv["id"], conv["customer_id"], config_version, approval_call_id, conv["id"]))
 
 
+def _described(attachments: list[Attachment]) -> list[dict]:
+    """What the agent hears about files: names and types only, and not endlessly many."""
+    shown = [{"filename": a.filename[:120], "content_type": a.content_type[:80]} for a in attachments[:10]]
+    return shown + [{"more": len(attachments) - 10}] * (len(attachments) > 10)
+
+
+def _attached(state: dict, tok: Tokenizer) -> list[str]:
+    files = state["message"].get("attachments")
+    return [untrusted("attachments", tok.protect(files))] if files else []
+
+
 def _without_cards(msg: Message) -> Message:
     """Nothing in Cairn needs a card number, so none gets past this point (section 11)."""
     envelope = dict(msg.channel.envelope)
@@ -195,7 +209,8 @@ async def handle_message(
                 "seq": turn["seq"], "steps": 0, "channel": msg.channel.type, "t0": time.time(),
                 "cost_usd": float(cstate.get("cost_usd", 0.0)),
                 "conversation_steps": int(cstate.get("conversation_steps", 0)),
-                "message": {"id": str(mrow["id"]), "content": msg.content},
+                "message": {"id": str(mrow["id"]), "content": msg.content, "attachments": _described(msg.attachments)},
+                "can_write": msg.can_write,
                 "history": await _history(conn, conversation_id, exclude=mrow["id"]),
                 "facts": cstate.get("facts", {}),
                 "pending_action": cstate.get("pending_action"),
@@ -327,6 +342,7 @@ async def _run(ctx: TurnContext, state: dict) -> TurnResult:
     max_steps = int(limits.get("max_steps_per_turn", 16))
     max_total = int(limits.get("max_steps_per_conversation", 200))
     budget = float(limits.get("cost_budget_per_conversation_usd", 0.75))
+    ctx.can_write = state.get("can_write", True)
     while state.get("next"):
         step = state["next"]
         if step not in ("hold", "escalate", "respond", "blocked"):
@@ -446,7 +462,7 @@ async def step_triage(ctx: TurnContext, state: dict, trace: dict) -> str:
         prompt="\n".join([
             section("pending_action", tok.protect(pending)), section("awaiting_answer_for", awaiting),
             untrusted("history", tok.protect(state["history"][-6:])),
-            untrusted(f"{state['untrusted_source']}_message", safe_text)]),
+            untrusted(f"{state['untrusted_source']}_message", safe_text), *_attached(state, tok)]),
         schema=skills.TRIAGE_SCHEMA,
         sandbox=lambda: skills.sandbox_triage(safe_text, pending_action=pending, awaiting=awaiting),
         max_tokens=1024,
@@ -588,7 +604,7 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
         return "escalate"
     tok = _tokenizer(state)
     facts = state["facts"]
-    tools = [t.prompt_view() for t in ctx.tools.values()]
+    tools = [t.prompt_view() for t in ctx.tools.values() if ctx.can_write or not t.is_write]
     call = ModelCall(
         step="plan", system=skills.PLAN_SYSTEM.format(brand=_brand(ctx)),
         prompt="\n".join([
@@ -596,7 +612,7 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
             untrusted("facts", tok.protect(visible_facts(facts))),
             untrusted("tool_results", tok.protect(visible_results(facts, state["results"]))),
             untrusted(f"{state['untrusted_source']}_message", tok.protect(state["message"]["content"])),
-            "Choose the next action."]),
+            *_attached(state, tok), "Choose the next action."]),
         schema=skills.PLAN_SCHEMA, sandbox=lambda: skills.sandbox_plan(state["intent"], facts, state["results"]),
         max_tokens=2048,
     )
@@ -648,7 +664,8 @@ async def step_act(ctx: TurnContext, state: dict, trace: dict) -> str:
             return "act"
         state["action_result"] = state["results"][-1]
         state["draft_kind"] = "action_result"
-        trace["summary"] += " · blocked by rule" if out.reason == "rule_block" else " · record unavailable"
+        trace["summary"] += {"rule_block": " · blocked by rule", "read_only": " · refused (read only)"}.get(
+            out.reason or "", " · record unavailable")
         return "draft"
 
     out = await _call_tool(ctx, state, spec, args, scope=str(ctx.turn_id))
@@ -705,6 +722,9 @@ async def _record_verdict(ctx: TurnContext, state: dict, trace: dict, rv: Review
 
 async def _call_tool(ctx: TurnContext, state: dict, spec: ToolSpec, args: dict, *, scope: str,
                      propose: bool = False) -> layer.ToolOutcome:
+    if spec.is_write and not ctx.can_write:
+        return layer.ToolOutcome("refused", error="this session may only read", reason="read_only",
+                                 customer_message=READ_ONLY_MESSAGE)
     return await layer.request_tool(None, ctx.tenant_id, spec, args, rules=ctx.rules,
                                     rule_context=_rule_context(ctx, state), ids=_ids(ctx, state), scope=scope,
                                     source=state["untrusted_source"], transport_for=ctx.transport, propose=propose)
@@ -798,6 +818,7 @@ def _draft_ctx(ctx: TurnContext, state: dict) -> dict:
         "action_result": state.get("action_result") if state.get("draft_kind") == "action_result" else None,
         "question": state.get("question") if state.get("draft_kind") == "ask" else None,
         "memory": state.get("memory") or [], "feedback": state.get("feedback"),
+        "attachments": state["message"].get("attachments"),
     }
 
 
@@ -865,6 +886,7 @@ async def step_supervise(ctx: TurnContext, state: dict, trace: dict) -> str:
         policy=ctx.config.get("policy", {}) | {"tone": ctx.config.get("tone", {}),
                                                "brand": _brand(ctx)},
         injection=state.get("injection", []), withheld=withheld(state), tokenizer=tok,
+        attachments=state["message"].get("attachments") or [],
     )
     rv = await review(inp, ctx.gateway, timeout_ms=int(sup_cfg.get("timeout_ms", 3500)),
                       force_timeout=bool(ctx.inject.get("supervisor_timeout")))
@@ -948,7 +970,7 @@ async def _finish(ctx: TurnContext, state: dict, *, text: str, action: str, verd
                   "cost_usd": state["cost_usd"], "conversation_steps": state.get("conversation_steps", 0),
                   "last_intent": state.get("intent"),
                   "hold_notice": state.get("hold_notice", False),
-                  "awaiting": state.get("intent") if state.get("draft_kind") == "ask" and action == "reply" else None}
+                  "awaiting": _still_awaiting(state) if action == "reply" else None}
         await conn.execute("""
             update conversations set state=%s, last_activity_at=now(),
               status = case when status = 'escalated' then status else %s end,  -- only a person ends a handover
@@ -965,6 +987,13 @@ async def _finish(ctx: TurnContext, state: dict, *, text: str, action: str, verd
     await ctx.emit({"type": "reply" if text else "reply.done", "text": text, "action": action, "verdict": verdict, "citations": citations,
                     "status": status, "message_id": message_id,
                     "approval": state.get("pending_approval")})
+
+
+def _still_awaiting(state: dict) -> str | None:
+    """The request whose missing detail we asked for. A policy question in between does not close it."""
+    if state.get("draft_kind") == "ask":
+        return state.get("intent")
+    return state.get("awaiting") if state.get("intent") == "policy_question" else None
 
 
 def _issue_key(state: dict) -> str | None:

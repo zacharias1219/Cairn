@@ -107,6 +107,7 @@ class ReviewInput:
     sensitive: list[dict] = field(default_factory=list)
     withheld: list[str] = field(default_factory=list)  # looked up, but not for this person to know
     tokenizer: Tokenizer = field(default_factory=Tokenizer)
+    attachments: list[dict] = field(default_factory=list)
 
 
 def deterministic_checks(inp: ReviewInput) -> list[d.Check]:
@@ -116,6 +117,7 @@ def deterministic_checks(inp: ReviewInput) -> list[d.Check]:
         + [s["content"] + " " + (s.get("title") or "") for s in inp.sources]
         + [json.dumps(t.get("output") or {}) for t in inp.tool_results]
         + [json.dumps(t.get("args") or {}) for t in inp.tool_results]
+        + [str(a.get("filename", "")) for a in inp.attachments]
         + inp.memory
     )
     knowledge_answer = inp.route == "answer" and bool(inp.sources) and inp.intent == "policy_question"
@@ -161,6 +163,7 @@ def _judge_prompt(inp: ReviewInput) -> str:
         section("intent", inp.intent),
         untrusted("conversation", safe(inp.history[-6:])),
         untrusted("customer_message", safe(inp.customer_message)),
+        *([untrusted("attachments", safe(inp.attachments))] if inp.attachments else []),
         untrusted("sources", safe(inp.sources)),
         untrusted("memory", safe(inp.memory)),
         untrusted("tool_results", safe(inp.tool_results)),

@@ -45,3 +45,4 @@ class Message(BaseModel):
     content: str
     attachments: list[Attachment] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    can_write: bool = True  # False when whoever sent this may only look things up
