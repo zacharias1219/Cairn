@@ -73,8 +73,8 @@ end $$;
 
 -- in_scope: at least one turn was about something the agent is meant to solve.
 alter table outcomes add column in_scope boolean not null default false;
-update outcomes set in_scope = intent in ('order_status','refund_request','cancel_subscription','change_address',
-                                          'policy_question','complaint');
+update outcomes set in_scope = true  -- a conversation that never said what it was about has no intent
+where intent in ('order_status','refund_request','cancel_subscription','change_address','policy_question','complaint');
 
 create table contact_reasons (
   id          uuid primary key default gen_random_uuid(),
