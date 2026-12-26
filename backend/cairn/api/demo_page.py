@@ -8,6 +8,9 @@ from urllib.parse import quote
 
 from cairn.security.crypto import identity_signature
 
+CSP = ("default-src 'none'; script-src 'self'; connect-src 'self' ws: wss:; style-src 'unsafe-inline'; "
+       "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
 DEMO_PEOPLE = [
     ("maya.chen@example.com", "Maya Chen", "Orders A1001 (delivered) and A1002 (shipped)"),
     ("sam.patel@example.com", "Sam Patel", "Order A1004 · $249 tent, refund needs approval"),

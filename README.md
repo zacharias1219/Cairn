@@ -125,6 +125,27 @@ signature gives an anonymous chat. When a different person (or nobody) is signed
 starts. Single-page apps can call `Cairn.identify({ email, name, issued_at, signature })` after sign-in and
 `Cairn.identify(null)` on sign-out.
 
+## Running it for a real company
+
+The demo company has published passwords, so it is never created when `CAIRN_ENV=production`. Set `CAIRN_SECRET_KEY`
+and `CAIRN_MASTER_KEY`, then:
+
+```bash
+cairn db migrate
+cairn tenant create "Northwind Tea" --slug northwind        # prints the widget key
+cairn user add ana@northwind.example --tenant northwind --name Ana --role admin    # asks for the password
+```
+
+- **Health:** `/healthz` answers while the process is alive; `/readyz` answers 200 once the database is reachable and
+  its migrations are current.
+- **Email:** set `CAIRN_SMTP_URL`, then the company's support address in the console. Ask for a DKIM key there and
+  publish the DNS record it shows. Point your mail provider's raw-message webhook at `/v1/email/inbound/<slug>` with an
+  API key (scope `email:inbound`) in the `X-Cairn-Key` header.
+- **Help desk:** hand-offs go to a webhook or to Zendesk (OAuth token). A webhook request carries
+  `X-Cairn-Signature: t=<unix seconds>,v1=<hex>`, the HMAC-SHA256 of `<t>.<raw body>` with the secret shown when you
+  set the address. Refuse an old `t`, and use `Idempotency-Key` to ignore repeats.
+- **One API instance:** rate limits and live chats are held in memory, so run one until they move to shared storage.
+
 ## How a turn works
 
 ```

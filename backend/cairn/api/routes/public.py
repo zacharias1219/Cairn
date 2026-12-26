@@ -10,11 +10,13 @@ import os
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
+from cairn.api.demo_page import CSP as DEMO_CSP
 from cairn.api.demo_page import render
+from cairn.api.deps import Principal, builder
 from cairn.api.realtime import hub
 from cairn.channels import email as email_channel
 from cairn.channels import smtp
@@ -296,7 +298,11 @@ async def email_inbound(slug: str, request: Request):
 # ------------------------------------------------------- sandbox + demo
 
 @router.post("/sandbox/mcp/commerce")
-async def sandbox_mcp(request: Request):
+async def sandbox_mcp(request: Request, p: Principal = Depends(builder)):
+    """The mock commerce server, for demo companies; an API key with the write scope works as its credential."""
+    async with tenant_tx(p.tenant_id) as conn:
+        if not (await fetch_one(conn, "select is_demo from tenants where id=%s", (p.tenant_id,)))["is_demo"]:
+            raise HTTPException(404, "not found")
     return SANDBOX.handle(await request.json())
 
 
@@ -312,10 +318,11 @@ async def widget_js():
 async def demo_store(slug: str, request: Request, signed_in_as: str | None = Query(default=None, alias="as")):
     async with anon_tx() as conn:
         t = await fetch_one(conn, "select * from auth_tenant_by_slug(%s)", (slug,))
-    if t is None:
-        raise HTTPException(404, "unknown tenant")
+    if t is None or not t["is_demo"]:
+        raise HTTPException(404, "not found")
     async with tenant_tx(t["id"]) as conn:
         row = await fetch_one(conn, "select widget_key, identity_secret from tenants where id=%s", (t["id"],))
     base = str(request.base_url).rstrip("/")
     # The demo signs its sample customers server-side, exactly as a real store would.
-    return render(t["name"], row["widget_key"], base, row["identity_secret"], signed_in_as)
+    return HTMLResponse(render(t["name"], row["widget_key"], base, row["identity_secret"], signed_in_as),
+                        headers={"content-security-policy": DEMO_CSP, "cache-control": "no-store"})

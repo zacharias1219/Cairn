@@ -1,4 +1,5 @@
 # One Python service, one Postgres, one queue (the queue lives in Postgres).
+# For local use: ports open on this machine only, and the demo company is created.
 # Every credential comes from .env (create it with scripts/gen-env.sh); none is written here.
 services:
   db:
@@ -6,7 +7,7 @@ services:
     env_file: [.env]
     environment:
       POSTGRES_DB: cairn
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
@@ -18,14 +19,15 @@ services:
     env_file: [.env]   # CAIRN_DATABASE_URL, CAIRN_ADMIN_DATABASE_URL, CAIRN_SECRET_KEY, CAIRN_MASTER_KEY
     environment:
       CAIRN_PUBLIC_URL: http://localhost:8000
-    ports: ["8000:8000"]
+      CAIRN_SEED_DEMO: "true"   # sample logins with published passwords; never in production
+    ports: ["127.0.0.1:8000:8000"]
     depends_on: { db: { condition: service_healthy } }
 
   console:
     build: { context: ./console, args: { CAIRN_API_URL: "http://api:8000" } }
     environment:
       CAIRN_API_URL: http://api:8000
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     depends_on: { api: { condition: service_healthy } }
 
 volumes:

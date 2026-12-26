@@ -1,7 +1,11 @@
 """Command line: `cairn <command>`.
 
     cairn db migrate           apply migrations and grant the app role
-    cairn seed                 provision the Acme Outfitters sandbox tenant
+    cairn tenant create NAME --slug SLUG
+                               set up a real company
+    cairn user add EMAIL --tenant SLUG --name NAME --role admin|builder|viewer
+                               add a person; the password is asked for, or read from stdin
+    cairn seed                 provision the Acme Outfitters demo company (never in production)
     cairn demo-traffic         generate realistic history for the console
     cairn eval run             run every evaluation; exit 1 if a gate fails
     cairn serve                run the API (and the in-process worker)
@@ -12,10 +16,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
+import re
 import sys
 
-from cairn.config import get_settings
+from psycopg.errors import UniqueViolation
+
+from cairn.config import ConfigError, get_settings
 
 
 def _print_eval(report: dict) -> None:
@@ -47,23 +55,69 @@ async def _with_pools(coro_fn):
         await close_pools()
 
 
-async def _tenant(slug: str):
+async def _tenant(slug: str, *, demo: bool = False):
     from cairn.db.core import fetch_one, system_tx
 
     async with system_tx() as conn:
-        row = await fetch_one(conn, "select id from tenants where slug=%s", (slug,))
+        row = await fetch_one(conn, "select id, is_demo from tenants where slug=%s", (slug,))
     if row is None:
-        raise SystemExit(f"tenant {slug!r} not found; run `cairn seed` first")
+        raise SystemExit(f"tenant {slug!r} not found; run `cairn tenant create` or `cairn seed` first")
+    if demo and not row["is_demo"]:
+        raise SystemExit(f"{slug!r} is a real company; invented traffic is for demo companies")
     return row["id"]
 
 
+async def _create_tenant(name: str, slug: str, plan: str):
+    from cairn.db.core import fetch_one, tenant_tx
+    from cairn.tenancy import provision
+
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", slug):
+        raise SystemExit("the slug may use lowercase letters, digits and dashes (2 to 41 characters)")
+    try:
+        tid = await provision(name, slug, plan=plan)
+    except UniqueViolation:
+        raise SystemExit(f"a tenant called {slug!r} already exists") from None
+    async with tenant_tx(tid) as conn:
+        return tid, (await fetch_one(conn, "select widget_key from tenants where id=%s", (tid,)))["widget_key"]
+
+
+async def _add_user(slug: str, email: str, name: str, role: str, password: str) -> None:
+    from cairn.tenancy import add_user
+
+    if len(password) < 12:
+        raise SystemExit("the password needs at least 12 characters")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", email):
+        raise SystemExit("that is not an email address")
+    try:
+        await add_user(await _tenant(slug), email, name, password, role)
+    except UniqueViolation:
+        raise SystemExit(f"{email} already has an account") from None
+
+
 def main(argv: list[str] | None = None) -> None:
+    try:
+        _main(argv)
+    except ConfigError as e:
+        raise SystemExit(str(e)) from None
+
+
+def _main(argv: list[str] | None) -> None:
     p = argparse.ArgumentParser(prog="cairn", description="Cairn: every agent leaves a trail.")
     sub = p.add_subparsers(dest="cmd", required=True)
     db = sub.add_parser("db")
     db.add_argument("action", choices=["migrate", "reset"])
     seed = sub.add_parser("seed")
     seed.add_argument("--slug", default="acme")
+    seed.add_argument("--if-enabled", action="store_true", help="do nothing unless CAIRN_SEED_DEMO=true")
+    tenant = sub.add_parser("tenant").add_subparsers(dest="action", required=True).add_parser("create")
+    tenant.add_argument("name")
+    tenant.add_argument("--slug", required=True)
+    tenant.add_argument("--plan", default="pilot", choices=["pilot", "growth", "scale"])
+    user = sub.add_parser("user").add_subparsers(dest="action", required=True).add_parser("add")
+    user.add_argument("email")
+    user.add_argument("--tenant", required=True)
+    user.add_argument("--name", required=True)
+    user.add_argument("--role", required=True, choices=["admin", "builder", "viewer"])
     dt = sub.add_parser("demo-traffic")
     dt.add_argument("--slug", default="acme")
     dt.add_argument("--conversations", type=int, default=140)
@@ -86,7 +140,18 @@ def main(argv: list[str] | None = None) -> None:
             reset()
         applied = migrate()
         print(f"migrations applied: {len(applied)}")
+    elif args.cmd == "tenant":
+        tid, key = asyncio.run(_with_pools(lambda: _create_tenant(args.name, args.slug, args.plan)))
+        print(f"tenant {args.slug} ready: {tid}\n  widget key: {key}\n"
+              f"  next: cairn user add you@example.com --tenant {args.slug} --name 'Your Name' --role admin")
+    elif args.cmd == "user":
+        password = getpass.getpass("Password: ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
+        asyncio.run(_with_pools(lambda: _add_user(args.tenant, args.email, args.name, args.role, password)))
+        print(f"{args.email} can sign in as {args.role}")
     elif args.cmd == "seed":
+        if args.if_enabled and not get_settings().seed_demo:
+            print("CAIRN_SEED_DEMO is not true: no demo company created")
+            return
         from cairn.tenancy import provision_demo
 
         tid = asyncio.run(_with_pools(lambda: provision_demo(args.slug)))
@@ -96,7 +161,7 @@ def main(argv: list[str] | None = None) -> None:
         from cairn.demo import generate
 
         async def go():
-            return await generate(await _tenant(args.slug), args.conversations)
+            return await generate(await _tenant(args.slug, demo=True), args.conversations)
 
         n = asyncio.run(_with_pools(go))
         print(f"generated {n} conversations")
@@ -115,7 +180,8 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "serve":
         import uvicorn
 
-        uvicorn.run("cairn.api.app:app", host=args.host, port=args.port, reload=args.reload)
+        uvicorn.run("cairn.api.app:app", host=args.host, port=args.port, reload=args.reload,
+                    ws_max_size=65536, server_header=False)
     elif args.cmd == "worker":
         from cairn.jobs.worker import run_forever
 

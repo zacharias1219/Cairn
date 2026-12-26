@@ -16,6 +16,7 @@ const nextConfig = {
       { source: "/demo/:path*", destination: `${api}/demo/:path*` },
       { source: "/widget.js", destination: `${api}/widget.js` },
       { source: "/healthz", destination: `${api}/healthz` },
+      { source: "/readyz", destination: `${api}/readyz` },
     ];
   },
 };

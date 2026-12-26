@@ -13,5 +13,6 @@ RUN useradd --system --create-home cairn && chown cairn /app/backend
 USER cairn
 EXPOSE 8000
 HEALTHCHECK --interval=5s --timeout=3s --start-period=40s --retries=12 \
-  CMD python -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
-CMD ["sh", "-c", "cairn db migrate && cairn seed && exec uvicorn cairn.api.app:app --host 0.0.0.0 --port 8000"]
+  CMD python -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"
+# The demo company is created only when CAIRN_SEED_DEMO=true.
+CMD ["sh", "-c", "cairn db migrate && cairn seed --if-enabled && exec cairn serve"]

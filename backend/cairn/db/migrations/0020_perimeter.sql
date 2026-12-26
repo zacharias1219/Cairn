@@ -50,3 +50,15 @@ alter table handoffs
   add column error text,
   add column external_ref text,
   add column delivered_at timestamptz;
+
+-- Demo companies get the demo store and the sandbox commerce server. Until now `cairn seed`
+-- was the only way to create a company, and it always gave it the sandbox tools.
+alter table tenants add column is_demo boolean not null default false;
+update tenants set is_demo = true where id in (select tenant_id from tools where server_url = 'sandbox://commerce');
+
+drop function auth_tenant_by_slug(text);
+create function auth_tenant_by_slug(p_slug text)
+returns table (id uuid, name text, is_demo boolean)
+language sql security definer set search_path = public stable as $$
+  select id, name, is_demo from tenants where slug = p_slug
+$$;

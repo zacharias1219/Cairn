@@ -17,7 +17,7 @@ router = APIRouter()
 def _start_session(response: Response, user: dict) -> None:
     s = get_settings()
     response.set_cookie(SESSION_COOKIE, issue_session(user["id"], user["tenant_id"], user["session_epoch"]),
-                        httponly=True, samesite="lax", secure=s.cookie_secure,
+                        httponly=True, samesite="lax", secure=s.secure_cookies,
                         max_age=s.session_ttl_hours * 3600, path="/")
 
 
