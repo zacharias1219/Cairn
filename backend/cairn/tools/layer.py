@@ -33,6 +33,7 @@ from psycopg import AsyncConnection
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx
 from cairn.db.locks import exclusive
 from cairn.rules.engine import Decision, Rule, evaluate, record_decision
+from cairn.security.pii import redact_cards
 from cairn.tools.transport import CallRejected, Transport, choose
 
 
@@ -243,6 +244,7 @@ async def request_tool(
     ``conn`` is not used: each step commits on its own. Callers should pass None and hold no
     transaction of their own across this call.
     """
+    args = redact_cards(args)  # an outside agent's call does not pass through the message intake
     key = idempotency_key(scope, spec.name, args) if spec.is_write else "read_" + uuid.uuid4().hex
     try:
         validate_args(spec, args)

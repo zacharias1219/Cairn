@@ -122,3 +122,15 @@ async def test_a_late_decision_keeps_what_the_conversation_has_learned_since(acm
     await _decide(acme, call_id)
     done = await say(acme, cid, "yes", SAM)
     assert "22 Pine St" in done.reply and sandbox.orders["A1005"]["shipping_address"].startswith("22 Pine St")
+
+
+async def test_a_card_number_in_an_outside_agents_call_is_not_kept(acme, sandbox):
+    _, customer = await start_conversation(acme, "pap", CustomerRef(email=SAM, verified=True))
+    async with tenant_tx(acme) as conn:
+        rules, tools = await load_active_rules(conn), await layer.load_tools(conn)
+    out = await layer.request_tool(
+        None, acme, tools["issue_refund"], {"order_id": "A1004", "amount": 249, "reason": "to 4242 4242 4242 4242"},
+        rules=rules, ids={"customer_id": customer}, scope="direct-card", source="pap",
+        rule_context={"customer": {"verified": True, "email": SAM}, "conversation": {"outside_agent": True}})
+    row = await one(acme, "select input from tool_calls where id=%s", (out.call_id,))
+    assert row["input"]["reason"] == "to [card number removed]"
