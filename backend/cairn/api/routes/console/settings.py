@@ -9,6 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from cairn.api.deps import ALL_SCOPES, Principal, admin, audit, person_admin, viewer
+from cairn.channels import smtp
+from cairn.config import get_settings
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx
 from cairn.security.crypto import hash_password_async, random_token, sha256
 
@@ -60,6 +62,66 @@ async def identity_rotate(p: Principal = Depends(person_admin)):
         await conn.execute("update tenants set identity_secret=%s where id=%s", (secret, p.tenant_id))
         await audit(conn, p, "identity_secret.rotate", "tenant")
     return {"secret": secret}
+
+
+# ------------------------------------------------------------------- email
+
+async def _email_settings(conn, p: Principal) -> dict:
+    t = await fetch_one(conn, "select slug from tenants where id=%s", (p.tenant_id,))
+    counts = await fetch_all(conn, "select status, count(*) as n from outbox_emails "
+                                   "where created_at > now() - interval '30 days' group by status")
+    cfg = await smtp.settings(conn, p.tenant_id)
+    dkim = await smtp.dkim_info(conn)
+    return {"from_address": cfg.get("from_address"), "from_name": cfg.get("from_name"),
+            "trusted_relay": cfg.get("trusted_relay"), "sending": smtp.cannot_send(cfg) is None,
+            "problem": smtp.cannot_send(cfg),
+            "inbound_url": f"{get_settings().public_url.rstrip('/')}/v1/email/inbound/{t['slug']}",
+            "dkim": dkim and {**dkim, "in_use": dkim["domain"] == smtp.domain_of(cfg.get("from_address") or "")},
+            "deliveries": {"queued": 0, "sent": 0, "failed": 0, "not_configured": 0,
+                           **{c["status"]: c["n"] for c in counts}}}
+
+
+class EmailBody(BaseModel):
+    from_address: str | None = Field(default=None, max_length=254,
+                                     pattern=r"^[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$")
+    from_name: str | None = Field(default=None, max_length=100, pattern=r"^[^\r\n<>\"]*$")
+    # The name the company's own mail server signs Authentication-Results headers with.
+    trusted_relay: str | None = Field(default=None, max_length=253, pattern=r"^[A-Za-z0-9.-]+$")
+
+
+@router.get("/settings/email")
+async def email_get(p: Principal = Depends(viewer)):
+    async with tenant_tx(p.tenant_id) as conn:
+        return await _email_settings(conn, p)
+
+
+@router.put("/settings/email")
+async def email_put(body: EmailBody, p: Principal = Depends(admin)):
+    cfg = {**body.model_dump(), "from_address": body.from_address and body.from_address.lower()}
+    async with tenant_tx(p.tenant_id) as conn:
+        await conn.execute("update tenants set settings = settings || %s where id=%s",
+                           (Jsonb({"email": cfg}), p.tenant_id))
+        await audit(conn, p, "settings.email", "tenant", cfg)
+        return await _email_settings(conn, p)
+
+
+class DkimBody(BaseModel):
+    rotate: bool = False
+
+
+@router.post("/settings/email/dkim")
+async def email_dkim(body: DkimBody, p: Principal = Depends(admin)):
+    """The DNS record to publish. Creates the signing key the first time, or a new one with ``rotate``."""
+    async with tenant_tx(p.tenant_id) as conn:
+        address = (await smtp.settings(conn, p.tenant_id)).get("from_address")
+        if not address:
+            raise HTTPException(409, "set the support address first")
+        info = await smtp.dkim_info(conn)
+        if body.rotate or info is None or info["domain"] != smtp.domain_of(address):
+            await smtp.generate_dkim(conn, p.tenant_id, smtp.domain_of(address))
+            info = await smtp.dkim_info(conn)
+            await audit(conn, p, "settings.dkim_key", "tenant", {"domain": info["domain"], "selector": info["selector"]})
+    return info
 
 
 class UserBody(BaseModel):

@@ -56,8 +56,7 @@ class Settings(BaseSettings):
     session_ttl_hours: int = 12
     cookie_secure: bool = False
 
-    dkim_selector: str = "cairn"
-    dkim_private_key_path: str | None = None
+    # smtps://user:password@host or smtp://user:password@host:587 (STARTTLS required).
     smtp_url: str | None = None
 
     # ------------------------------------------------------------ database

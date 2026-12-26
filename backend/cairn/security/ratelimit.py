@@ -29,6 +29,7 @@ CHAT_SESSION_IP = Limit("chat.session.ip", 60, 60)
 CHAT_MESSAGE = Limit("chat.message", 20, 60)
 CHAT_FEEDBACK = Limit("chat.feedback", 5, 3600)
 INBOUND = Limit("inbound", 300, 60)
+INBOUND_SENDER = Limit("inbound.sender", 20, 3600)
 
 _MAX_BUCKETS = 50_000
 _buckets: dict[tuple[str, str], tuple[float, float]] = {}  # (tokens left, as of)

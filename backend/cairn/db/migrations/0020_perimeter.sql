@@ -9,3 +9,37 @@ returns table (id uuid, tenant_id uuid, password_hash text, role text, session_e
 language sql security definer set search_path = public stable as $$
   select id, tenant_id, password_hash, role, session_epoch from users where lower(email) = lower(p_email)
 $$;
+
+-- Credentials a tenant gives us (or we generate for them), sealed with cairn.security.crypto.seal.
+-- meta holds only what may be shown: a DKIM selector and public key, for example.
+create table tenant_secrets (
+  tenant_id    uuid not null references tenants(id) on delete cascade,
+  name         text not null,
+  ciphertext   bytea not null,
+  wrapped_key  bytea not null,
+  meta         jsonb not null default '{}'::jsonb,
+  created_at   timestamptz not null default now(),
+  primary key (tenant_id, name)
+);
+select cairn_protect('tenant_secrets');
+
+-- Which emails have been taken in, so a relay delivering one twice gets one answer.
+-- The key is a hash of the Message-ID; no personal data is kept here.
+create table inbound_emails (
+  tenant_id       uuid not null references tenants(id) on delete cascade,
+  message_key     text not null,
+  conversation_id uuid references conversations(id) on delete cascade,
+  received_at     timestamptz not null default now(),
+  processed_at    timestamptz,
+  primary key (tenant_id, message_key)
+);
+select cairn_protect('inbound_emails');
+
+alter table outbox_emails
+  add column status text not null default 'queued' check (status in ('queued','sent','failed','not_configured')),
+  add column error text,
+  add column attempts int not null default 0,
+  add column reply_to uuid references messages(id) on delete cascade,
+  add unique (tenant_id, reply_to);
+update outbox_emails set status = 'not_configured', error = 'Written before outgoing email existed' where sent_at is null;
+create index on outbox_emails (tenant_id, message_id);

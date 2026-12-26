@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from cairn.api.demo_page import render
 from cairn.api.realtime import hub
 from cairn.channels import email as email_channel
+from cairn.channels import smtp
 from cairn.channels.message import ChannelInfo, CustomerRef, Message
 from cairn.channels.service import start_conversation
 from cairn.db.core import Jsonb, anon_tx, fetch_all, fetch_one, tenant_tx
@@ -259,15 +260,36 @@ async def email_inbound(slug: str, request: Request):
     tid = tenant["id"]
     ratelimit.enforce(ratelimit.INBOUND, str(tid))
     raw = await request.body()
-    msg = email_channel.parse_inbound(raw, str(tid))
+    if len(raw) > email_channel.MAX_RAW_BYTES:
+        raise HTTPException(413, "email is too large")
+    async with tenant_tx(tid) as conn:
+        cfg = await smtp.settings(conn, tid)
+    msg = await asyncio.to_thread(email_channel.parse_inbound, raw, str(tid), trusted_relay=cfg.get("trusted_relay"))
+    env = msg.channel.envelope
+    if env["automatic"] or env["from"] == cfg.get("from_address"):
+        return {"ignored": "automatic message"}
+    if not env["from"]:
+        raise HTTPException(422, "the email has no usable From address")
     if not msg.content:
         raise HTTPException(422, "empty message after removing quoted text")
-    conv_id = await email_channel.find_thread(tid, msg.channel.envelope)
-    if conv_id is None:
-        conv_id, _ = await start_conversation(tid, "email", msg.customer, subject=msg.channel.envelope.get("subject"),
-                                              external_thread_id=msg.channel.envelope.get("thread_root"),
-                                              verified=False)
-    res = await handle_message(msg, conv_id)  # the reply is queued for delivery with the turn
+    ratelimit.enforce(ratelimit.INBOUND_SENDER, f"{tid}:{env['from']}")
+    seen = await email_channel.claim(tid, env["message_key"])
+    if seen and seen["processed_at"]:
+        return {"conversation_id": seen["conversation_id"], "duplicate": True}
+    if seen:
+        raise HTTPException(503, "this email is being handled now", headers={"Retry-After": "300"})
+    try:
+        conv_id = await email_channel.find_thread(tid, env)
+        if conv_id is None:
+            # Mail the relay calls forged is answered like anyone's, but never filed under the customer it names.
+            who = None if env["sender_auth"] == "fail" else msg.customer
+            conv_id, _ = await start_conversation(tid, "email", who, subject=env["subject"],
+                                                  external_thread_id=env["thread_root"], verified=False)
+        res = await handle_message(msg, conv_id)  # the reply is queued for delivery with the turn
+    except Exception:
+        await email_channel.release(tid, env["message_key"])
+        raise
+    await email_channel.settle(tid, env["message_key"], conv_id)
     return {"conversation_id": conv_id, "reply": res.reply, "action": res.action}
 
 
