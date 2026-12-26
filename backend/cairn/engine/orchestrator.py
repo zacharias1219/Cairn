@@ -20,7 +20,6 @@ import asyncio
 import copy
 import json
 import logging
-import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -43,7 +42,7 @@ from cairn.knowledge.embed import embed
 from cairn.knowledge.store import search
 from cairn.llm.gateway import ModelCall, ModelGateway, ModelResult, ModelUnavailable
 from cairn.rules.engine import Rule, evaluate, load_active_rules, record_decision
-from cairn.security.pii import Tokenizer, find_pii, mask_obj, redact_cards
+from cairn.security.pii import Tokenizer, find_pii, mask_obj, redact_cards, without_pii
 from cairn.supervisor import detectors
 from cairn.supervisor.supervisor import ActionInput, Review, ReviewInput, review, review_action
 from cairn.tools import layer
@@ -130,6 +129,7 @@ async def _noop(_: dict) -> None:
 
 log = logging.getLogger("cairn.engine")
 MAX_RESUMES = 3
+MAX_QUERY = 1000
 
 
 @asynccontextmanager
@@ -492,9 +492,7 @@ async def step_triage(ctx: TurnContext, state: dict, trace: dict) -> str:
 
 async def step_retrieve(ctx: TurnContext, state: dict, trace: dict) -> str:
     q = f"{state['triage'].get('search_query', '')} {state['message']['content']}".strip()
-    for _, value in find_pii(q):
-        q = q.replace(value, " ")  # personal data is never a search term
-    q = re.sub(r"\[[A-Z]+_\d+\]", " ", q)
+    q = without_pii(q[:MAX_QUERY])  # personal data is never a search term
     async with ctx.tx() as conn:
         hits = await search(conn, q, k=int(ctx.config.get("retrieval", {}).get("top_k", 3)))
         memory = await _recall(ctx, conn, state, q)

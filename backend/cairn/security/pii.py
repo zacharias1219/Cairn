@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 _UUID = re.compile(r"(?<![0-9a-f])[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?![0-9a-f])", re.I)
 _LOCAL = "[A-Za-z0-9._%+-]"
-_EMAIL = re.compile(rf"(?<!{_LOCAL}){_LOCAL}++@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}}\b")
+EMAIL = re.compile(rf"(?<!{_LOCAL}){_LOCAL}++@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}}\b")
 _PHONE = re.compile(r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}(?!\w)")
 _SSN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _IBAN = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
@@ -78,7 +78,7 @@ def _cards(text: str) -> Iterator[Span]:
 
 # Earlier kinds win where two overlap.
 _DETECTORS: list[tuple[str, Callable[[str], Iterator[Span]]]] = [
-    ("EMAIL", _spans_of(_EMAIL)), ("CARD", _cards), ("SSN", _spans_of(_SSN)), ("IBAN", _spans_of(_IBAN)),
+    ("EMAIL", _spans_of(EMAIL)), ("CARD", _cards), ("SSN", _spans_of(_SSN)), ("IBAN", _spans_of(_IBAN)),
     ("ADDRESS", _spans_of(_POSTAL, _STREET)), ("PHONE", _spans_of(_PHONE)),
 ]
 
@@ -176,6 +176,11 @@ def mask_obj(obj, known: Tokenizer | None = None):
 _TOKEN = re.compile(r"\[([A-Z]+_\d+)\]")
 
 
+def without_pii(text: str) -> str:
+    """The text with personal data and tokens cut out."""
+    return _replace(_TOKEN.sub(" ", text), lambda kind, value: " ")
+
+
 @dataclass
 class Tokenizer:
     """Reversible tokens for personal data sent to a model.
@@ -188,10 +193,12 @@ class Tokenizer:
     forward: dict[str, str] = field(default_factory=dict)
     backward: dict[str, str] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
+    known: list[str] = field(default_factory=list)  # values to look for by themselves; patterns find the others
 
     def know(self, kind: str, value: str | None) -> None:
-        if value and len(value) >= 4 and value not in self.forward:
+        if value and len(value) >= 4 and value not in self.known:
             self._token(kind, value)
+            self.known.append(value)
 
     def _token(self, kind: str, value: str) -> str:
         if value not in self.forward:
@@ -201,9 +208,9 @@ class Tokenizer:
         return self.forward[value]
 
     def swap_known(self, text: str, swap: Callable[[str, str], str]) -> str:
-        if not self.forward:
+        if not self.known:
             return text
-        known = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(v) for v in sorted(self.forward, key=len, reverse=True))
+        known = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(v) for v in sorted(self.known, key=len, reverse=True))
                            + r")(?!\w)")
         return known.sub(lambda m: swap(self.forward[m[0]].strip("[]").rpartition("_")[0], m[0]), text)
 
@@ -217,11 +224,11 @@ class Tokenizer:
         return _walk(value, lambda s: _TOKEN.sub(lambda m: self.backward.get(m[0], m[0]), s), spare_ids=False)
 
     def to_state(self) -> dict:
-        return {"backward": self.backward}
+        return {"backward": self.backward, "known": self.known}
 
     @classmethod
     def from_state(cls, data: dict | None) -> Tokenizer:
-        t = cls()
+        t = cls(known=list((data or {}).get("known", [])))
         for token, original in (data or {}).get("backward", {}).items():
             t.backward[token] = original
             t.forward[original] = token

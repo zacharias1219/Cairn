@@ -7,9 +7,11 @@ the same result (F4).
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from typing import Any
+
+from cairn.rules.pattern import PatternError, check
+from cairn.rules.pattern import search as pattern_search
 
 _MISSING = object()
 
@@ -93,7 +95,7 @@ OPS: dict[str, Callable[..., Any]] = {
     "lower": lambda a: _lower(a),
     # Cairn extensions, still pure functions of their input.
     "contains_any": lambda text, words: any(_lower(w) in _lower(text) for w in (words or [])),
-    "matches": lambda text, pattern: bool(re.search(pattern, str(text or ""), re.I)),
+    "matches": lambda text, pattern: pattern_search(pattern, str(text or "")),
     "length": lambda a: len(a) if isinstance(a, (list, str)) else 0,
 }
 
@@ -156,7 +158,7 @@ def apply(logic: Any, data: Any = None) -> Any:
 
 
 def validate(logic: Any) -> None:
-    """Raise RuleSyntaxError for unknown operators anywhere in the tree."""
+    """Raise RuleSyntaxError for unknown operators and unusable patterns anywhere in the tree."""
     if isinstance(logic, list):
         for x in logic:
             validate(x)
@@ -167,6 +169,13 @@ def validate(logic: Any) -> None:
         op, raw = next(iter(logic.items()))
         if op not in OPS and op not in LAZY:
             raise RuleSyntaxError(f"unknown operator: {op}")
+        if op == "matches":
+            if not isinstance(raw, list) or len(raw) != 2 or not isinstance(raw[1], str):
+                raise RuleSyntaxError("matches needs a text and a pattern written out in the rule")
+            try:
+                check(raw[1])
+            except PatternError as e:
+                raise RuleSyntaxError(str(e)) from e
         validate(raw)
 
 
