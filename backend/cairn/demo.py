@@ -17,8 +17,10 @@ import uuid
 from cairn.channels.message import ChannelInfo, CustomerRef, Message
 from cairn.channels.service import start_conversation
 from cairn.db.core import fetch_one, system_tx, tenant_tx
-from cairn.engine import approvals
+from cairn.engine import approvals, handoff
 from cairn.engine.orchestrator import handle_message
+from cairn.insights import monitoring, reasons
+from cairn.knowledge import drafts
 from cairn.memory.store import erase_customer, remember
 from cairn.outcomes.engine import close_conversation, finalize_due
 from cairn.pap import gateway as pap
@@ -165,9 +167,23 @@ async def generate(tid: uuid.UUID, n: int = 140, seed: int = 7) -> int:
         made += 1
 
     await finalize_due(tid)
+    await _answered_by_a_person(tid)
+    await reasons.update(tid)
+    await drafts.collect(tid)
+    await monitoring.draw_sample(tid)
     await _pap_activity(tid)
     await _erasure_example(tid)
     return made
+
+
+async def _answered_by_a_person(tid: uuid.UUID) -> None:
+    """A question no source covers, which becomes a draft article."""
+    c, _ = await start_conversation(tid, "web", None)
+    await _say(tid, c, None, False, "Do you sponsor local running clubs?")
+    await _say(tid, c, None, False, "Can I talk to a real person please")
+    await handoff.human_reply(tid, c, "Hi! Yes, we sponsor running clubs with at least ten members. Clubs apply every "
+                                      "March through the community page.", "Jesse Alvarez")
+    await close_conversation(tid, c, "ended")
 
 
 async def _pap_activity(tid: uuid.UUID) -> None:

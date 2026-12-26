@@ -149,6 +149,13 @@ cairn user add ana@northwind.example --tenant northwind --name Ana --role admin 
 - **Help desk:** hand-offs go to a webhook or to Zendesk (OAuth token). A webhook request carries
   `X-Cairn-Signature: t=<unix seconds>,v1=<hex>`, the HMAC-SHA256 of `<t>.<raw body>` with the secret shown when you
   set the address. Refuse an old `t`, and use `Idempotency-Key` to ignore repeats.
+- **Erasure and backups:** set `CAIRN_ERASURE_LOG_PATH` to a file on storage that is not restored with the database.
+  Keep backups for at most 30 days. After restoring one, run `cairn erasures replay`: until then `/readyz` answers 503
+  and nobody is served, so an erased customer cannot come back.
+- **Retention:** `retention_days` in the company's settings deletes older conversations, memories and customers.
+  Outcomes stay, without personal data, so invoices can still be explained.
+- **Alerts and reviews:** set an address under `PUT /api/settings/alerts`; it is called, signed like a hand-off, when
+  supervisor interventions of one type jump. Every Monday 100 random conversations are drawn for a person to read.
 - **One API instance:** rate limits and live chats are held in memory, so run one until they move to shared storage.
 
 ## How a turn works
