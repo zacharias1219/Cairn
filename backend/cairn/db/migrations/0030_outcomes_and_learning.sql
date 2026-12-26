@@ -99,3 +99,50 @@ create table conversation_topics (
 );
 create index on conversation_topics (tenant_id, reason_id);
 select cairn_protect('conversation_topics');
+
+-- ---------------------------------------- knowledge history and drafts (F6, F11)
+
+alter table knowledge_sources add column version int not null default 1;
+
+-- Every text a source ever had. Going back adds a version; it never removes one.
+create table knowledge_versions (
+  id                   uuid primary key default gen_random_uuid(),
+  tenant_id            uuid not null references tenants(id) on delete cascade,
+  source_id            uuid not null references knowledge_sources(id) on delete cascade,
+  version              int not null,
+  title                text not null,
+  content              text not null,
+  owner                text not null,
+  kind                 text not null,
+  url                  text,
+  review_interval_days int not null,
+  reviewed_at          timestamptz not null,
+  actor_label          text,
+  note                 text,
+  created_at           timestamptz not null default now(),
+  unique (source_id, version)
+);
+select cairn_protect('knowledge_versions');
+insert into knowledge_versions (tenant_id, source_id, version, title, content, owner, kind, url, review_interval_days,
+                                reviewed_at, created_at)
+select tenant_id, id, 1, title, content, owner, kind, url, review_interval_days, reviewed_at, updated_at
+from knowledge_sources;
+
+-- Articles proposed from what the team had to answer. They hold no personal data and are not a source until approved.
+create table article_drafts (
+  id              uuid primary key default gen_random_uuid(),
+  tenant_id       uuid not null references tenants(id) on delete cascade,
+  conversation_id uuid unique references conversations(id) on delete set null,
+  status          text not null check (status in ('pending','approved','rejected','skipped')),
+  question        text not null default '',
+  title           text not null default '',
+  content         text not null default '',
+  embedding       vector(384),
+  source_id       uuid references knowledge_sources(id) on delete set null,
+  approver_label  text,
+  note            text,
+  created_at      timestamptz not null default now(),
+  decided_at      timestamptz
+);
+create index on article_drafts (tenant_id, status, created_at desc);
+select cairn_protect('article_drafts');

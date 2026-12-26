@@ -26,6 +26,7 @@ def load() -> None:
     import cairn.insights.reasons  # noqa: F401
     import cairn.jobs.handoff  # noqa: F401
     import cairn.jobs.housekeeping  # noqa: F401
+    import cairn.knowledge.drafts  # noqa: F401
 
 
 async def handle(job: dict) -> None:

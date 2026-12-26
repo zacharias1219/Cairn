@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 import uuid
 from dataclasses import dataclass
@@ -62,14 +63,17 @@ async def reindex(tenant_id: uuid.UUID) -> int:
 async def upsert_source(
     conn: AsyncConnection, tenant_id: uuid.UUID, *, title: str, content: str, owner: str,
     kind: str = "policy", url: str | None = None, source_id: uuid.UUID | None = None,
-    review_interval_days: int = 90, reviewed_at=None,
-) -> dict:
+    review_interval_days: int = 90, reviewed_at=None, by: str | None = None, note: str | None = None,
+) -> dict | None:
+    """Create a source, or change one, and keep the text it had. None when the source does not exist."""
     if source_id:
         row = await fetch_one(conn, """
             update knowledge_sources set title=%s, content=%s, owner=%s, kind=%s, url=%s,
-              review_interval_days=%s, updated_at=now(), reviewed_at=coalesce(%s, now())
+              review_interval_days=%s, updated_at=now(), version=version + 1, reviewed_at=coalesce(%s, now())
             where id=%s returning *""",
             (title, content, owner, kind, url, review_interval_days, reviewed_at, source_id))
+        if row is None:
+            return None
         await conn.execute("delete from knowledge_chunks where source_id=%s", (source_id,))
     else:
         row = await fetch_one(conn, """
@@ -77,7 +81,11 @@ async def upsert_source(
               review_interval_days, reviewed_at)
             values (%s,%s,%s,%s,%s,%s,%s,coalesce(%s, now())) returning *""",
             (tenant_id, title, content, owner, kind, url, review_interval_days, reviewed_at))
-    assert row is not None
+    await conn.execute("""
+        insert into knowledge_versions (tenant_id, source_id, version, title, content, owner, kind, url,
+          review_interval_days, reviewed_at, actor_label, note)
+        select tenant_id, id, version, title, content, owner, kind, url, review_interval_days, reviewed_at, %s, %s
+        from knowledge_sources where id=%s""", (by, note, row["id"]))
     for i, (heading, text) in enumerate(chunk(content)):
         await conn.execute(
             "insert into knowledge_chunks (tenant_id, source_id, ord, heading, content, embedding) "
@@ -85,6 +93,36 @@ async def upsert_source(
             (tenant_id, row["id"], i, heading, text, vec(await embed(_indexed(title, heading, text)))),
         )
     return row
+
+
+async def versions(conn: AsyncConnection, source_id: uuid.UUID) -> list[dict]:
+    return await fetch_all(conn, "select version, title, owner, actor_label as changed_by, note, created_at "
+                                 "from knowledge_versions where source_id=%s order by version desc", (source_id,))
+
+
+async def version(conn: AsyncConnection, source_id: uuid.UUID, number: int) -> dict | None:
+    """One version, with what it changed compared to the one before."""
+    rows = await fetch_all(conn, """
+        select version, title, content, owner, kind, url, review_interval_days, reviewed_at, actor_label as changed_by,
+          note, created_at
+        from knowledge_versions where source_id=%s and version in (%s, %s) order by version desc""",
+        (source_id, number, number - 1))
+    if not rows or rows[0]["version"] != number:
+        return None
+    before, after = ([f"{k}: {r[k]}" for k in ("title", "owner", "kind", "url", "review_interval_days")]
+                     + ["", *r["content"].splitlines()] if r else [] for r in (rows[1] if rows[1:] else None, rows[0]))
+    return {**rows[0], "diff": "\n".join(difflib.unified_diff(
+        before, after, f"version {number - 1}", f"version {number}", lineterm=""))}
+
+
+async def rollback(conn: AsyncConnection, tenant_id: uuid.UUID, source_id: uuid.UUID, number: int, by: str) -> dict | None:
+    """Publish an earlier text again, with the review date it had, as a new version."""
+    old = await version(conn, source_id, number)
+    if old is None:
+        return None
+    fields = ("title", "content", "owner", "kind", "url", "review_interval_days", "reviewed_at")
+    return await upsert_source(conn, tenant_id, source_id=source_id, by=by, note=f"Back to version {number}",
+                               **{k: old[k] for k in fields})
 
 
 @dataclass
