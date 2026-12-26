@@ -27,6 +27,7 @@ LOGIN_ACCOUNT = Limit("login.account", 8, 300)
 LOGIN_IP = Limit("login.ip", 40, 300)
 CHAT_SESSION_IP = Limit("chat.session.ip", 60, 60)
 CHAT_MESSAGE = Limit("chat.message", 20, 60)
+CHAT_FEEDBACK = Limit("chat.feedback", 5, 3600)
 INBOUND = Limit("inbound", 300, 60)
 
 _MAX_BUCKETS = 50_000

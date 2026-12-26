@@ -43,6 +43,25 @@ async def settings_patch(body: TenantSettings, p: Principal = Depends(admin)):
     return {"ok": True}
 
 
+@router.get("/settings/identity")
+async def identity(p: Principal = Depends(person_admin)):
+    """The secret a store's server signs customer identities with (README, "Add the chat")."""
+    async with tenant_tx(p.tenant_id) as conn:
+        t = await fetch_one(conn, "select identity_secret from tenants where id=%s", (p.tenant_id,))
+        await audit(conn, p, "identity_secret.view", "tenant")
+    return {"secret": t["identity_secret"]}
+
+
+@router.post("/settings/identity/rotate")
+async def identity_rotate(p: Principal = Depends(person_admin)):
+    """Signatures made with the old secret stop working at once."""
+    secret = random_token("id", 32)
+    async with tenant_tx(p.tenant_id) as conn:
+        await conn.execute("update tenants set identity_secret=%s where id=%s", (secret, p.tenant_id))
+        await audit(conn, p, "identity_secret.rotate", "tenant")
+    return {"secret": secret}
+
+
 class UserBody(BaseModel):
     email: str
     name: str

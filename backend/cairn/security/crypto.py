@@ -82,13 +82,25 @@ def read_session(token: str) -> dict[str, Any] | None:
         return None
 
 
-def identity_signature(secret: str, customer_ref: str) -> str:
-    """HMAC a business computes server-side to vouch for a signed-in customer."""
-    return hmac.new(secret.encode(), customer_ref.encode(), hashlib.sha256).hexdigest()
+IDENTITY_TTL = 12 * 3600
 
 
-def verify_identity_signature(secret: str, customer_ref: str, signature: str) -> bool:
-    return hmac.compare_digest(identity_signature(secret, customer_ref), signature or "")
+def identity_signature(secret: str, email: str, issued_at: int) -> str:
+    """HMAC a business computes on its server to vouch for a signed-in customer.
+
+    The recipe merchants copy (README, "Add the chat"): hex HMAC-SHA256 of
+    ``"<unix seconds>:<lowercase email>"`` with the tenant's identity secret.
+    """
+    return hmac.new(secret.encode(), f"{issued_at}:{email.lower()}".encode(), hashlib.sha256).hexdigest()
+
+
+def check_identity(secret: str, email: str, issued_at: int | None, signature: str | None) -> str:
+    """"verified", "expired" or "invalid"."""
+    if issued_at is None or not hmac.compare_digest(
+            identity_signature(secret, email, issued_at).encode(), (signature or "").encode()):
+        return "invalid"
+    age = time.time() - issued_at
+    return "verified" if -300 <= age <= IDENTITY_TTL else "expired"
 
 
 # ----------------------------------------------------- envelope encryption

@@ -99,6 +99,32 @@ Open `http://localhost:8000/demo/acme` for the storefront with the widget. Pick 
 verified flows (Maya: refunds under $100; Sam: a $249 refund that waits for approval; Jordan: Trail Club
 cancellation and a refund outside the 30-day window).
 
+## Add the chat
+
+One tag, before `</body>`:
+
+```html
+<script async src="https://cairn.example.com/widget.js" data-key="pk_your_key"></script>
+```
+
+For a signed-in customer, your server adds their signed identity to the same tag. The signature is a hex HMAC-SHA256
+of `<unix seconds>:<lowercase email>` with your identity secret (console, Settings; keep it on the server):
+
+```python
+import hashlib, hmac, html, time
+
+def cairn_tag(key, secret, email, name):
+    at = int(time.time())
+    sig = hmac.new(secret.encode(), f"{at}:{email.lower()}".encode(), hashlib.sha256).hexdigest()
+    return (f'<script async src="https://cairn.example.com/widget.js" data-key="{key}" data-email="{html.escape(email)}" '
+            f'data-name="{html.escape(name)}" data-issued-at="{at}" data-signature="{sig}"></script>')
+```
+
+A signature works for 12 hours, so render the tag per page view and never cache it for other people. An expired or wrong
+signature gives an anonymous chat. When a different person (or nobody) is signed in, the stored chat ends and a new one
+starts. Single-page apps can call `Cairn.identify({ email, name, issued_at, signature })` after sign-in and
+`Cairn.identify(null)` on sign-out.
+
 ## How a turn works
 
 ```

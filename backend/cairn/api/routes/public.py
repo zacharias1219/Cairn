@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import os
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
+from cairn.api.demo_page import render
 from cairn.api.realtime import hub
 from cairn.channels import email as email_channel
 from cairn.channels.message import ChannelInfo, CustomerRef, Message
@@ -22,11 +24,12 @@ from cairn.engine.config import load_config
 from cairn.engine.orchestrator import handle_message
 from cairn.jobs.queue import enqueue
 from cairn.security import ratelimit
-from cairn.security.crypto import random_token, sha256, verify_identity_signature
+from cairn.security.crypto import check_identity, random_token, sha256
 from cairn.tools.sandbox_commerce import SANDBOX
 
 log = logging.getLogger("cairn.public")
 router = APIRouter()
+AUTH_TIMEOUT = 10  # seconds a new socket has to say who it is
 WIDGET_DIST = Path(os.environ.get("CAIRN_WIDGET_DIST") or Path(__file__).resolve().parents[4] / "widget" / "dist")
 
 
@@ -39,9 +42,10 @@ async def _tenant_by_key(key: str) -> dict:
 
 
 class IdentifyBody(BaseModel):
-    email: str | None = None
-    name: str | None = None
-    signature: str | None = None
+    email: str | None = Field(default=None, max_length=320)
+    name: str | None = Field(default=None, max_length=200)
+    issued_at: int | None = None
+    signature: str | None = Field(default=None, max_length=200)
 
 
 class SessionBody(BaseModel):
@@ -56,30 +60,51 @@ async def _session(tenant_id, token: str) -> dict | None:
                                (sha256(token),))
 
 
+async def _verified_email(tid, s: dict) -> str | None:
+    """The signed identity this session was opened with, if any."""
+    if not s["customer_id"] or not (s["data"] or {}).get("verified"):
+        return None
+    async with tenant_tx(tid) as conn:
+        return (await fetch_one(conn, "select email from customers where id=%s", (s["customer_id"],)))["email"]
+
+
+async def _resume(tid, token: str, ref: CustomerRef | None) -> dict | None:
+    """Continue a stored session, but only for the identity it was opened with.
+
+    Browsers are shared: when someone else (or nobody) is signed in now, the
+    stored session ends and the caller starts a new one.
+    """
+    s = await _session(tid, token)
+    if s is None:
+        return None
+    if await _verified_email(tid, s) != (ref.email if ref else None):
+        async with tenant_tx(tid) as conn:
+            await conn.execute("update chat_sessions set expires_at=now() where id=%s", (s["id"],))
+        return None
+    async with tenant_tx(tid) as conn:
+        conv = await fetch_one(conn, "select status, ended_at from conversations where id=%s", (s["conversation_id"],))
+        if conv["ended_at"] is not None:
+            return None
+        msgs = await fetch_all(conn, "select id, role, content, metadata, created_at from messages "
+                                     "where conversation_id=%s order by created_at", (s["conversation_id"],))
+    return {"conversation_id": s["conversation_id"], "messages": msgs, "resumed": True, "status": conv["status"]}
+
+
 @router.post("/v1/chat/sessions")
 async def chat_session(body: SessionBody, request: Request):
     ratelimit.enforce(ratelimit.CHAT_SESSION_IP, ratelimit.client_ip(request))
     t = await _tenant_by_key(body.key)
     tid = t["id"]
-    if body.session_token:
-        s = await _session(tid, body.session_token)
-        if s:
-            async with tenant_tx(tid) as conn:
-                msgs = await fetch_all(conn, "select id, role, content, metadata, created_at from messages "
-                                             "where conversation_id=%s order by created_at", (s["conversation_id"],))
-                conv = await fetch_one(conn, "select status, ended_at from conversations where id=%s",
-                                       (s["conversation_id"],))
-            if conv and conv["ended_at"] is None:
-                return {"session_token": body.session_token, "conversation_id": s["conversation_id"],
-                        "messages": msgs, "resumed": True, "status": conv["status"]}
-    ref = None
-    verified = False
+    identity, ref = "none", None
     if body.customer and body.customer.email:
-        verified = verify_identity_signature(t["identity_secret"], body.customer.email.lower(),
-                                             body.customer.signature or "")
+        c = body.customer
+        identity = check_identity(t["identity_secret"], c.email, c.issued_at, c.signature)
         # Only a verified identity links the chat to a customer record and its memory.
-        if verified:
-            ref = CustomerRef(email=body.customer.email.lower(), name=body.customer.name, verified=True)
+        if identity == "verified":
+            ref = CustomerRef(email=c.email.lower(), name=c.name, verified=True)
+    verified = ref is not None
+    if body.session_token and (resumed := await _resume(tid, body.session_token, ref)):
+        return {**resumed, "session_token": body.session_token, "verified": verified, "identity": identity}
     cid, cust = await start_conversation(tid, "web", ref)
     token = random_token("cs", 24)
     async with tenant_tx(tid) as conn:
@@ -90,7 +115,7 @@ async def chat_session(body: SessionBody, request: Request):
                                                    "name": body.customer.name if body.customer else None}),
              dt.datetime.now(dt.UTC) + dt.timedelta(days=7)))
     return {"session_token": token, "conversation_id": cid, "messages": [], "resumed": False, "status": "active",
-            "verified": verified}
+            "verified": verified, "identity": identity}
 
 
 @router.get("/v1/widget/config")
@@ -113,30 +138,63 @@ async def _run_turn(tid, conv_id, content: str, verified_email: str | None):
     return await handle_message(msg, conv_id, emit=hub.emitter(str(conv_id)))
 
 
+async def _read(ws: WebSocket) -> dict:
+    """The next frame; anything that is not a JSON object reads as an empty one."""
+    try:
+        data = json.loads(await ws.receive_text())
+    except (ValueError, KeyError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+async def _authenticate(ws: WebSocket) -> tuple[uuid.UUID, dict] | None:
+    """The first frame carries the credentials: in the URL they would end up in access logs."""
+    try:
+        hello = await asyncio.wait_for(_read(ws), AUTH_TIMEOUT)
+        t = await _tenant_by_key(str(hello.get("key", "")))
+    except (TimeoutError, HTTPException):
+        return None
+    s = await _session(t["id"], str(hello.get("token", "")))
+    return (t["id"], s) if s and hello.get("type") == "auth" else None
+
+
+async def _request_close(tid, conv_id: str) -> None:
+    """Queue the close once, however often the customer asks."""
+    async with tenant_tx(tid) as conn:
+        c = await fetch_one(conn, "select ended_at from conversations where id=%s for update", (conv_id,))
+        queued = await fetch_one(conn, "select 1 from jobs where kind='close_conversation' and status in "
+                                       "('queued','running') and payload->>'conversation_id'=%s limit 1", (conv_id,))
+        if c and c["ended_at"] is None and not queued:
+            await enqueue(conn, tid, "close_conversation", {"conversation_id": conv_id, "reason": "ended by customer"})
+
+
 @router.websocket("/v1/chat/ws")
-async def chat_ws(ws: WebSocket, key: str, token: str):
+async def chat_ws(ws: WebSocket):
     await ws.accept()
     try:
-        t = await _tenant_by_key(key)
-    except HTTPException:
+        auth = await _authenticate(ws)
+    except WebSocketDisconnect:
+        return
+    if auth is None:
         await ws.close(code=4401)
         return
-    tid = t["id"]
-    s = await _session(tid, token)
-    if s is None:
-        await ws.close(code=4401)
-        return
+    tid, s = auth
     conv_id = str(s["conversation_id"])
+    email = await _verified_email(tid, s)
     hub.add(conv_id, ws, str(s["customer_id"]) if s["customer_id"] else None)
-    email = None
-    if s["customer_id"] and (s["data"] or {}).get("verified"):
-        async with tenant_tx(tid) as conn:
-            email = (await fetch_one(conn, "select email from customers where id=%s", (s["customer_id"],)))["email"]
     running: asyncio.Task | None = None
+
+    async def turn(content: str) -> None:
+        try:
+            await _run_turn(tid, uuid.UUID(conv_id), content, email)
+        except Exception:  # noqa: BLE001 - the customer sees a calm error, the log keeps the detail
+            log.exception("turn failed")
+            await hub.send(conv_id, {"type": "error", "message": "Something went wrong on our side. Please try again."})
+
     try:
         await ws.send_json({"type": "ready", "conversation_id": conv_id})
         while True:
-            data = await ws.receive_json()
+            data = await _read(ws)
             kind = data.get("type")
             if kind == "message":
                 content = str(data.get("content", "")).strip()[:4000]
@@ -149,26 +207,18 @@ async def chat_ws(ws: WebSocket, key: str, token: str):
                     await ws.send_json({"type": "error", "message": "That's a lot of messages at once. "
                                                                     "Please wait a moment and try again."})
                     continue
-
-                async def go(c=content):
-                    try:
-                        await _run_turn(tid, uuid.UUID(conv_id), c, email)
-                    except Exception:  # noqa: BLE001 - the customer sees a calm error, the trail keeps the detail
-                        log.exception("turn failed")
-                        await hub.send(conv_id, {"type": "error", "message": "Something went wrong on our side. "
-                                                                             "Please try again."})
-                running = asyncio.create_task(go())
+                running = asyncio.create_task(turn(content))
             elif kind == "feedback":
-                value = int(data.get("value", 0))
-                async with tenant_tx(tid) as conn:
-                    await conn.execute("""
-                        insert into customer_signals (tenant_id, conversation_id, customer_id, kind, value, comment)
-                        values (%s,%s,%s,%s,%s,%s)""",
-                        (tid, conv_id, s["customer_id"], "csat", max(1, min(5, value)), data.get("comment")))
-                await ws.send_json({"type": "feedback.ok"})
+                value = data.get("value")
+                if isinstance(value, int) and 1 <= value <= 5 and not ratelimit.take(ratelimit.CHAT_FEEDBACK, conv_id):
+                    async with tenant_tx(tid) as conn:
+                        await conn.execute("""
+                            insert into customer_signals (tenant_id, conversation_id, customer_id, kind, value, comment)
+                            values (%s,%s,(select customer_id from conversations where id=%s),%s,%s,%s)""",
+                            (tid, conv_id, conv_id, "csat", value, str(data.get("comment") or "")[:1000] or None))
+                    await ws.send_json({"type": "feedback.ok"})
             elif kind == "end":
-                async with tenant_tx(tid) as conn:
-                    await enqueue(conn, tid, "close_conversation", {"conversation_id": conv_id, "reason": "ended by customer"})
+                await _request_close(tid, conv_id)
                 await ws.send_json({"type": "ended"})
             elif kind == "ping":
                 await ws.send_json({"type": "pong"})
@@ -237,7 +287,7 @@ async def widget_js():
 
 
 @router.get("/demo/{slug}", response_class=HTMLResponse)
-async def demo_store(slug: str, request: Request):
+async def demo_store(slug: str, request: Request, signed_in_as: str | None = Query(default=None, alias="as")):
     async with anon_tx() as conn:
         t = await fetch_one(conn, "select * from auth_tenant_by_slug(%s)", (slug,))
     if t is None:
@@ -245,7 +295,5 @@ async def demo_store(slug: str, request: Request):
     async with tenant_tx(t["id"]) as conn:
         row = await fetch_one(conn, "select widget_key, identity_secret from tenants where id=%s", (t["id"],))
     base = str(request.base_url).rstrip("/")
-    from cairn.api.demo_page import render
-
     # The demo signs its sample customers server-side, exactly as a real store would.
-    return render(t["name"], row["widget_key"], base, row["identity_secret"])
+    return render(t["name"], row["widget_key"], base, row["identity_secret"], signed_in_as)
