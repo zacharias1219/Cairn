@@ -43,3 +43,28 @@ alter table erasure_requests add column error text;
 alter table erasure_requests add column log_entry jsonb;
 alter table erasure_requests add column logged_at timestamptz;
 create index on erasure_requests (tenant_id, customer_id);
+
+-- ---------------------------------------------------------- retention (F10)
+
+-- When the order and membership records were dropped from this conversation; null while it still needs them.
+alter table conversations add column account_data_removed_at timestamptz;
+create index on conversations (tenant_id, ended_at) where account_data_removed_at is null;
+create index on conversations (tenant_id, last_activity_at);
+
+-- cairn.retention = 'on' lets the retention job delete trail rows past the company's own limit, and nothing else.
+create or replace function cairn_trail_guard() returns trigger
+language plpgsql as $$
+begin
+  -- The trail is append-only. Erasure (F7) runs with cairn.erasure = 'on' inside its own transaction.
+  if coalesce(current_setting('cairn.erasure', true), '') = 'on' then
+    return case when tg_op = 'DELETE' then old else new end;
+  end if;
+  if tg_op = 'DELETE' and coalesce(current_setting('cairn.retention', true), '') = 'on' then
+    return old;
+  end if;
+  if tg_op = 'UPDATE' and coalesce(current_setting('cairn.merge', true), '') = 'on'
+     and to_jsonb(new) - 'customer_id' = to_jsonb(old) - 'customer_id' then
+    return new;
+  end if;
+  raise exception 'trail tables are append-only (%.%)', tg_table_name, tg_op;
+end $$;

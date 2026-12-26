@@ -122,7 +122,7 @@ async def on_customer_message(conn: AsyncConnection, conversation: dict) -> None
     await conn.execute("select 1 from outcomes where conversation_id=%s and status='pending' for update",
                        (conversation["id"],))
     if conversation["ended_at"]:
-        await conn.execute("update conversations set ended_at=null, end_reason=null, "
+        await conn.execute("update conversations set ended_at=null, end_reason=null, account_data_removed_at=null, "
                            "status = case when status='closed' then 'active' else status end where id=%s",
                            (conversation["id"],))
 

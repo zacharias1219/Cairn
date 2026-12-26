@@ -7,7 +7,7 @@ import uuid
 
 from cairn.db.core import fetch_all, tenant_tx
 from cairn.jobs.registry import every, job
-from cairn.memory import erasure_log
+from cairn.memory import erasure_log, retention
 from cairn.memory.store import erase_customer, remember
 from cairn.outcomes.engine import close_conversation, finalize_due
 
@@ -20,6 +20,7 @@ async def close(tenant_id: uuid.UUID, p: dict) -> None:
     cid = uuid.UUID(p["conversation_id"])
     await close_conversation(tenant_id, cid, p.get("reason", "ended"))
     await remember(tenant_id, cid)
+    await retention.forget_account_data(tenant_id, cid)
 
 
 @job("remember")
@@ -50,3 +51,13 @@ async def close_idle(tenant_id: uuid.UUID) -> None:
 @every(60)
 async def finalize_outcomes(tenant_id: uuid.UUID) -> None:
     await finalize_due(tenant_id)
+
+
+@every(300)
+async def forget_account_data(tenant_id: uuid.UUID) -> None:
+    await retention.forget_account_data(tenant_id)
+
+
+@every(3600)
+async def apply_retention(tenant_id: uuid.UUID) -> None:
+    await retention.apply_retention(tenant_id)
