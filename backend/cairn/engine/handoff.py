@@ -17,6 +17,7 @@ from cairn.channels import delivery
 from cairn.db.core import Jsonb, fetch_one, tenant_tx
 from cairn.db.locks import exclusive
 from cairn.jobs.queue import enqueue
+from cairn.security.pii import redact_cards
 
 
 class HandoffError(ValueError):
@@ -59,6 +60,7 @@ async def release(tenant_id: uuid.UUID, conversation_id: uuid.UUID, user: str = 
 async def human_reply(tenant_id: uuid.UUID, conversation_id: uuid.UUID, text: str, user: str, *,
                       actor_id: uuid.UUID | None = None) -> dict:
     """Send a person's reply through the customer's own channel. The conversation is theirs from here on."""
+    text = redact_cards(text)
     async with _open(tenant_id, conversation_id) as (conn, conv):
         m = await fetch_one(conn, """
             insert into messages (tenant_id, conversation_id, customer_id, role, channel, content, metadata)

@@ -126,3 +126,10 @@ async def test_an_interrupted_turn_does_not_talk_over_the_person_who_stepped_in(
     turn = await one(acme, "select id from turns where conversation_id=%s", (cid,))
     assert (await resume_turn(acme, turn["id"])).action == "held"
     assert (await one(acme, "select status from conversations where id=%s", (cid,)))["status"] == "escalated"
+
+
+async def test_a_card_number_typed_by_staff_is_not_kept_or_sent(acme, sandbox):
+    cid = await _escalated(acme)
+    m = await handoff.human_reply(acme, cid, "I see the card 4111 1111 1111 1111 on file", "Riley")
+    kept = await one(acme, "select content from messages where id=%s", (m["id"],))
+    assert "1111" not in m["content"] and "1111" not in kept["content"]
