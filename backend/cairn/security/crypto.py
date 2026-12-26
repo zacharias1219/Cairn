@@ -46,11 +46,12 @@ def random_token(prefix: str, nbytes: int = 24) -> str:
     return f"{prefix}_{secrets.token_urlsafe(nbytes)}"
 
 
-def issue_session(user_id: uuid.UUID, tenant_id: uuid.UUID, role: str, email: str = "") -> str:
+def issue_session(user_id: uuid.UUID, tenant_id: uuid.UUID, epoch: int) -> str:
+    """Says who signed in, not what they may do: the role is read from the database on each request."""
     s = get_settings()
     now = int(time.time())
     payload = {
-        "sub": str(user_id), "tid": str(tenant_id), "role": role, "email": email,
+        "sub": str(user_id), "tid": str(tenant_id), "epoch": epoch,
         "iat": now, "exp": now + s.session_ttl_hours * 3600,
     }
     return jwt.encode(payload, s.session_secret, algorithm="HS256")

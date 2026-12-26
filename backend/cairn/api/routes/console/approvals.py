@@ -7,7 +7,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from cairn.api.deps import Principal, builder, viewer
+from cairn.api.deps import Principal, person_builder, viewer
 from cairn.db.core import fetch_all, fetch_one, tenant_tx
 from cairn.engine import approvals
 
@@ -41,7 +41,7 @@ class Decision(BaseModel):
 
 
 @router.post("/approvals/{call_id}")
-async def approvals_decide(call_id: uuid.UUID, body: Decision, p: Principal = Depends(builder)):
+async def approvals_decide(call_id: uuid.UUID, body: Decision, p: Principal = Depends(person_builder)):
     from cairn.api.realtime import hub
 
     async with tenant_tx(p.tenant_id) as conn:

@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from cairn.api.deps import SESSION_COOKIE, Principal, current_principal
+from cairn.api.deps import SESSION_COOKIE, Principal, audit, signed_in, viewer
 from cairn.config import get_settings
 from cairn.db.core import anon_tx, fetch_one, tenant_tx
-from cairn.security.crypto import issue_session, verify_password
+from cairn.security.crypto import hash_password, issue_session, verify_password
 
 router = APIRouter()
+
+
+def _start_session(response: Response, user: dict) -> None:
+    s = get_settings()
+    response.set_cookie(SESSION_COOKIE, issue_session(user["id"], user["tenant_id"], user["session_epoch"]),
+                        httponly=True, samesite="lax", secure=s.cookie_secure,
+                        max_age=s.session_ttl_hours * 3600, path="/")
+
 
 class Login(BaseModel):
     email: str
@@ -23,10 +31,7 @@ async def login(body: Login, response: Response):
         u = await fetch_one(conn, "select * from auth_user_by_email(%s)", (body.email,))
     if u is None or not verify_password(body.password, u["password_hash"]):
         raise HTTPException(401, "Email or password is incorrect")
-    token = issue_session(u["id"], u["tenant_id"], u["role"], body.email.lower())
-    s = get_settings()
-    response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", secure=s.cookie_secure,
-                        max_age=s.session_ttl_hours * 3600, path="/")
+    _start_session(response, u)
     async with tenant_tx(u["tenant_id"]) as conn:
         await conn.execute("update users set last_login_at=now() where id=%s", (u["id"],))
     return {"ok": True, "role": u["role"]}
@@ -38,8 +43,28 @@ async def logout(response: Response):
     return {"ok": True}
 
 
+class PasswordChange(BaseModel):
+    current: str
+    new: str = Field(min_length=12, max_length=200)
+
+
+@router.post("/auth/password")
+async def change_password(body: PasswordChange, response: Response, p: Principal = Depends(signed_in)):
+    """Change your own password. Every other session ends; this one continues."""
+    async with tenant_tx(p.tenant_id) as conn:
+        u = await fetch_one(conn, "select password_hash from users where id=%s", (p.user_id,))
+    if not verify_password(body.current, u["password_hash"]):
+        raise HTTPException(403, "The current password is incorrect")
+    async with tenant_tx(p.tenant_id) as conn:
+        u = await fetch_one(conn, "update users set password_hash=%s, session_epoch=session_epoch+1 where id=%s "
+                                  "returning id, tenant_id, session_epoch", (hash_password(body.new), p.user_id))
+        await audit(conn, p, "user.password_change", f"user:{p.user_id}")
+    _start_session(response, u)
+    return {"ok": True}
+
+
 @router.get("/auth/me")
-async def me(p: Principal = Depends(current_principal)):
+async def me(p: Principal = Depends(viewer)):
     async with tenant_tx(p.tenant_id) as conn:
         t = await fetch_one(conn, "select id, name, slug, plan, widget_key, settings from tenants where id=%s",
                             (p.tenant_id,))

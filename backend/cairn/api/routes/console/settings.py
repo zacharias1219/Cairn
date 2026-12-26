@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from cairn.api.deps import Principal, admin, audit, viewer
+from cairn.api.deps import ALL_SCOPES, Principal, admin, audit, person_admin, viewer
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx
 from cairn.security.crypto import hash_password, random_token, sha256
 
@@ -46,15 +47,17 @@ class UserBody(BaseModel):
     email: str
     name: str
     role: str = Field(pattern="^(admin|builder|viewer)$")
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=12, max_length=200)
 
 
 @router.post("/users")
-async def user_create(body: UserBody, p: Principal = Depends(admin)):
+async def user_create(body: UserBody, p: Principal = Depends(person_admin)):
     async with tenant_tx(p.tenant_id) as conn:
         row = await fetch_one(conn, "insert into users (tenant_id, email, name, password_hash, role) "
-                                    "values (%s,lower(%s),%s,%s,%s) returning id",
+                                    "values (%s,lower(%s),%s,%s,%s) on conflict do nothing returning id",
                               (p.tenant_id, body.email, body.name, hash_password(body.password), body.role))
+        if row is None:
+            raise HTTPException(409, "that email address already has an account")
         await audit(conn, p, "user.create", f"user:{row['id']}", {"email": body.email, "role": body.role})
     return {"id": row["id"]}
 
@@ -64,25 +67,38 @@ class RoleBody(BaseModel):
 
 
 @router.patch("/users/{uid}")
-async def user_role(uid: uuid.UUID, body: RoleBody, p: Principal = Depends(admin)):
+async def user_role(uid: uuid.UUID, body: RoleBody, p: Principal = Depends(person_admin)):
     if uid == p.user_id:
         raise HTTPException(409, "you cannot change your own role")
     async with tenant_tx(p.tenant_id) as conn:
-        before = await fetch_one(conn, "select role from users where id=%s", (uid,))
+        before = await fetch_one(conn, "select role from users where id=%s for update", (uid,))
+        if before is None:
+            raise HTTPException(404, "not found")
         await conn.execute("update users set role=%s where id=%s", (body.role, uid))
-        await audit(conn, p, "user.role_change", f"user:{uid}", {"from": (before or {}).get("role"), "to": body.role})
+        await audit(conn, p, "user.role_change", f"user:{uid}", {"from": before["role"], "to": body.role})
+    return {"ok": True}
+
+
+@router.delete("/users/{uid}")
+async def user_remove(uid: uuid.UUID, p: Principal = Depends(person_admin)):
+    if uid == p.user_id:
+        raise HTTPException(409, "you cannot remove yourself")
+    async with tenant_tx(p.tenant_id) as conn:
+        gone = await fetch_one(conn, "delete from users where id=%s returning email, role", (uid,))
+        if gone is None:
+            raise HTTPException(404, "not found")
+        await audit(conn, p, "user.remove", f"user:{uid}", gone)
     return {"ok": True}
 
 
 class KeyBody(BaseModel):
     name: str
-    scopes: list[str] = ["read"]
+    scopes: list[Literal[ALL_SCOPES]] = Field(default=["read"], min_length=1)
 
 
 @router.post("/api-keys")
-async def key_create(body: KeyBody, p: Principal = Depends(admin)):
-    allowed = {"read", "write", "admin", "email:inbound", "chat"}
-    scopes = sorted(set(body.scopes) & allowed) or ["read"]
+async def key_create(body: KeyBody, p: Principal = Depends(person_admin)):
+    scopes = sorted(set(body.scopes))
     token = random_token("ck")
     async with tenant_tx(p.tenant_id) as conn:
         row = await fetch_one(conn, "insert into api_keys (tenant_id, name, prefix, key_hash, scopes, created_by) "
@@ -93,7 +109,7 @@ async def key_create(body: KeyBody, p: Principal = Depends(admin)):
 
 
 @router.delete("/api-keys/{kid}")
-async def key_revoke(kid: uuid.UUID, p: Principal = Depends(admin)):
+async def key_revoke(kid: uuid.UUID, p: Principal = Depends(person_admin)):
     async with tenant_tx(p.tenant_id) as conn:
         await conn.execute("update api_keys set revoked_at=now() where id=%s", (kid,))
         await audit(conn, p, "api_key.revoke", f"api_key:{kid}")
