@@ -544,7 +544,7 @@ async def _recall(ctx: TurnContext, conn: AsyncConnection, state: dict, q: str) 
         return []  # only for the customer themselves: a From address can be anyone's
     rows = await fetch_all(conn, """
         select content from memory_items where customer_id=%s and (source_conversation_id is distinct from %s)
-        order by embedding <=> %s::vector limit 3""", (cid, ctx.conversation_id, vec(embed(q))))
+        order by embedding <=> %s::vector limit 3""", (cid, ctx.conversation_id, vec(await embed(q))))
     return [r["content"] for r in rows]
 
 

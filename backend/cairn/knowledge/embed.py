@@ -5,8 +5,11 @@ hashing over word unigrams and bigrams, sublinear term frequency, and L2
 normalization into 384 dimensions. It needs no network and no model
 weights, which keeps the stack to one service and one database, and it is
 good enough for hybrid retrieval where Postgres full-text search carries
-the exact-term signal. A hosted embedding model can replace it by
-implementing ``embed``; the column width is the only contract.
+the exact-term signal.
+
+``CAIRN_EMBEDDER=package.module:Class`` puts another ``Embedder`` in its
+place, such as a client for a hosted model. Vectors of two embedders cannot
+be compared, so run ``cairn knowledge reindex`` after changing it.
 """
 
 from __future__ import annotations
@@ -14,6 +17,11 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from functools import lru_cache
+from importlib import import_module
+from typing import Protocol
+
+from cairn.config import get_settings
 
 DIM = 384
 
@@ -36,10 +44,14 @@ def tokens(text: str) -> list[str]:
     return [_stem(w) for w in _WORD.findall((text or "").lower()) if w not in _STOP]
 
 
-class HashingEmbedder:
-    dim = DIM
+class Embedder(Protocol):
+    async def embed(self, text: str) -> list[float]:
+        """A vector of DIM numbers. Texts that mean the same should point the same way."""
+        ...
 
-    def embed(self, text: str) -> list[float]:
+
+class HashingEmbedder:
+    async def embed(self, text: str) -> list[float]:
         toks = tokens(text)
         feats: dict[str, float] = {}
         for t in toks:
@@ -57,8 +69,17 @@ class HashingEmbedder:
         return [x / norm for x in v]
 
 
-_default = HashingEmbedder()
+@lru_cache
+def embedder() -> Embedder:
+    path = get_settings().embedder
+    if not path:
+        return HashingEmbedder()
+    module, _, name = path.partition(":")
+    return getattr(import_module(module), name)()
 
 
-def embed(text: str) -> list[float]:
-    return _default.embed(text)
+async def embed(text: str) -> list[float]:
+    v = await embedder().embed(text)
+    if len(v) != DIM:
+        raise ValueError(f"the embedder returned {len(v)} dimensions, not {DIM}")
+    return v

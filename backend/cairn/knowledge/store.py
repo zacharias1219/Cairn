@@ -8,8 +8,9 @@ from dataclasses import dataclass
 
 from psycopg import AsyncConnection
 
-from cairn.db.core import fetch_all, fetch_one, vec
+from cairn.db.core import fetch_all, fetch_one, tenant_tx, vec
 from cairn.knowledge.embed import embed, tokens
+from cairn.security.pii import without_pii
 
 MAX_CHUNK_CHARS = 700
 
@@ -38,6 +39,26 @@ def chunk(content: str) -> list[tuple[str | None, str]]:
     return out
 
 
+def _indexed(title: str, heading: str | None, text: str) -> str:
+    return f"{title} {heading or ''} {text}"
+
+
+async def reindex(tenant_id: uuid.UUID) -> int:
+    """Embed every chunk and memory again, after the embedder changed."""
+    n = 0
+    async with tenant_tx(tenant_id) as conn:
+        for c in await fetch_all(conn, "select c.id, c.heading, c.content, s.title from knowledge_chunks c "
+                                       "join knowledge_sources s on s.id = c.source_id"):
+            await conn.execute("update knowledge_chunks set embedding=%s::vector where id=%s",
+                               (vec(await embed(_indexed(c["title"], c["heading"], c["content"]))), c["id"]))
+            n += 1
+        for m in await fetch_all(conn, "select id, content from memory_items"):
+            await conn.execute("update memory_items set embedding=%s::vector where id=%s",
+                               (vec(await embed(without_pii(m["content"]))), m["id"]))
+            n += 1
+    return n
+
+
 async def upsert_source(
     conn: AsyncConnection, tenant_id: uuid.UUID, *, title: str, content: str, owner: str,
     kind: str = "policy", url: str | None = None, source_id: uuid.UUID | None = None,
@@ -61,7 +82,7 @@ async def upsert_source(
         await conn.execute(
             "insert into knowledge_chunks (tenant_id, source_id, ord, heading, content, embedding) "
             "values (%s,%s,%s,%s,%s,%s::vector)",
-            (tenant_id, row["id"], i, heading, text, vec(embed(f"{title} {heading or ''} {text}"))),
+            (tenant_id, row["id"], i, heading, text, vec(await embed(_indexed(title, heading, text)))),
         )
     return row
 
@@ -90,7 +111,7 @@ async def search(conn: AsyncConnection, query: str, k: int = 4) -> list[Hit]:
     q = query.strip()
     if not q:
         return []
-    qv = vec(embed(q))
+    qv = vec(await embed(q))
     # OR the query terms so a chunk matching any of them is a keyword candidate.
     ts_query = " | ".join(sorted(set(tokens(q)))) or "cairnnomatch"
     rows = await fetch_all(conn, """

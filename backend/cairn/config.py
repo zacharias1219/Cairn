@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # smtps://user:password@host or smtp://user:password@host:587 (STARTTLS required).
     smtp_url: str | None = None
 
+    # "package.module:Class" of an embedder to use instead of the local one (cairn.knowledge.embed).
+    embedder: str | None = None
+
     # A file outside the database and its backups, on storage of its own, that lists completed erasures.
     # After a restore the service stays closed until `cairn erasures replay` has repeated them.
     erasure_log_path: str | None = None

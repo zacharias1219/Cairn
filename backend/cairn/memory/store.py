@@ -31,7 +31,7 @@ from cairn.knowledge.embed import embed
 from cairn.llm.gateway import ModelCall, ModelGateway
 from cairn.memory import erasure_log, scrub
 from cairn.memory.erasure_log import BACKUP_RETENTION_DAYS
-from cairn.security.pii import Tokenizer
+from cairn.security.pii import Tokenizer, without_pii
 
 log = logging.getLogger("cairn.memory")
 ERASURE_SLA_HOURS = 72
@@ -108,7 +108,7 @@ async def remember(tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> int:
             await conn.execute("""
                 insert into memory_items (tenant_id, customer_id, kind, content, embedding, source_conversation_id)
                 values (%s,%s,%s,%s,%s::vector,%s)""",
-                (tenant_id, conv["customer_id"], kind, content, vec(embed(content)), conversation_id))
+                (tenant_id, conv["customer_id"], kind, content, vec(await embed(without_pii(content))), conversation_id))
     return len(items)
 
 

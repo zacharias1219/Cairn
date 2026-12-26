@@ -8,6 +8,7 @@
     cairn user add EMAIL --tenant SLUG --name NAME --role admin|builder|viewer
                                add a person; the password is asked for, or read from stdin
     cairn erasures replay      after restoring a backup: repeat the erasures made since then
+    cairn knowledge reindex    after changing CAIRN_EMBEDDER: embed all knowledge and memories again
     cairn seed                 provision the Acme Outfitters demo company (never in production)
     cairn demo-traffic         generate realistic history for the console
     cairn eval run             run every evaluation; exit 1 if a gate fails
@@ -144,6 +145,7 @@ def _main(argv: list[str] | None) -> None:
     user.add_argument("--name", required=True)
     user.add_argument("--role", required=True, choices=["admin", "builder", "viewer"])
     sub.add_parser("erasures").add_argument("action", choices=["replay"])
+    sub.add_parser("knowledge").add_argument("action", choices=["reindex"])
     dt = sub.add_parser("demo-traffic")
     dt.add_argument("--slug", default="acme")
     dt.add_argument("--conversations", type=int, default=140)
@@ -192,6 +194,16 @@ def _main(argv: list[str] | None) -> None:
         if not get_settings().erasure_log_path:
             raise SystemExit("CAIRN_ERASURE_LOG_PATH is not set, so there is no log to replay")
         print(f"erasures replayed: {asyncio.run(_with_pools(erasure_log.replay))}")
+    elif args.cmd == "knowledge":
+        from cairn.db.core import fetch_all, system_tx
+        from cairn.knowledge.store import reindex
+
+        async def go():
+            async with system_tx() as conn:
+                tenants = await fetch_all(conn, "select id from tenants")
+            return sum([await reindex(t["id"]) for t in tenants])
+
+        print(f"embedded again: {asyncio.run(_with_pools(go))}")
     elif args.cmd == "demo-traffic":
         from cairn.demo import generate
 
