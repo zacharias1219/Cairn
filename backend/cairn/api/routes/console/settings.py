@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from cairn.api.deps import ALL_SCOPES, Principal, admin, audit, person_admin, viewer
 from cairn.db.core import Jsonb, fetch_all, fetch_one, tenant_tx
-from cairn.security.crypto import hash_password, random_token, sha256
+from cairn.security.crypto import hash_password_async, random_token, sha256
 
 router = APIRouter()
 
@@ -52,10 +52,11 @@ class UserBody(BaseModel):
 
 @router.post("/users")
 async def user_create(body: UserBody, p: Principal = Depends(person_admin)):
+    password_hash = await hash_password_async(body.password)
     async with tenant_tx(p.tenant_id) as conn:
         row = await fetch_one(conn, "insert into users (tenant_id, email, name, password_hash, role) "
                                     "values (%s,lower(%s),%s,%s,%s) on conflict do nothing returning id",
-                              (p.tenant_id, body.email, body.name, hash_password(body.password), body.role))
+                              (p.tenant_id, body.email, body.name, password_hash, body.role))
         if row is None:
             raise HTTPException(409, "that email address already has an account")
         await audit(conn, p, "user.create", f"user:{row['id']}", {"email": body.email, "role": body.role})

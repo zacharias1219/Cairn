@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -34,6 +35,23 @@ def verify_password(password: str, stored: str) -> bool:
         return False
     dk = hashlib.scrypt(password.encode(), salt=base64.b64decode(salt_b64), **_SCRYPT)
     return hmac.compare_digest(dk, base64.b64decode(dk_b64))
+
+
+# scrypt takes ~30 ms and 16 MB on purpose, so requests run it on a thread, a few at a time.
+_hashing = asyncio.Semaphore(4)
+_NOBODY = hash_password(secrets.token_urlsafe(16))
+
+
+async def hash_password_async(password: str) -> str:
+    async with _hashing:
+        return await asyncio.to_thread(hash_password, password)
+
+
+async def check_password(password: str, stored: str | None) -> bool:
+    """With no stored hash (unknown account) this does the same work and says no."""
+    async with _hashing:
+        ok = await asyncio.to_thread(verify_password, password, stored or _NOBODY)
+    return ok and stored is not None
 
 
 # ------------------------------------------------------------------ tokens

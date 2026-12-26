@@ -21,6 +21,7 @@ from cairn.db.core import Jsonb, anon_tx, fetch_all, fetch_one, tenant_tx
 from cairn.engine.config import load_config
 from cairn.engine.orchestrator import handle_message
 from cairn.jobs.queue import enqueue
+from cairn.security import ratelimit
 from cairn.security.crypto import random_token, sha256, verify_identity_signature
 from cairn.tools.sandbox_commerce import SANDBOX
 
@@ -56,7 +57,8 @@ async def _session(tenant_id, token: str) -> dict | None:
 
 
 @router.post("/v1/chat/sessions")
-async def chat_session(body: SessionBody):
+async def chat_session(body: SessionBody, request: Request):
+    ratelimit.enforce(ratelimit.CHAT_SESSION_IP, ratelimit.client_ip(request))
     t = await _tenant_by_key(body.key)
     tid = t["id"]
     if body.session_token:
@@ -143,6 +145,10 @@ async def chat_ws(ws: WebSocket, key: str, token: str):
                 if running and not running.done():
                     await ws.send_json({"type": "error", "message": "Still working on your last message"})
                     continue
+                if ratelimit.take(ratelimit.CHAT_MESSAGE, conv_id):
+                    await ws.send_json({"type": "error", "message": "That's a lot of messages at once. "
+                                                                    "Please wait a moment and try again."})
+                    continue
 
                 async def go(c=content):
                     try:
@@ -185,6 +191,7 @@ async def chat_http(body: ChatHttp):
     s = await _session(t["id"], body.token)
     if s is None:
         raise HTTPException(401, "session expired")
+    ratelimit.enforce(ratelimit.CHAT_MESSAGE, str(s["conversation_id"]))
     res = await _run_turn(t["id"], s["conversation_id"], body.content, None)
     return {"reply": res.reply, "action": res.action, "citations": res.citations, "status": res.status}
 
@@ -200,6 +207,7 @@ async def email_inbound(slug: str, request: Request):
     if tenant is None or k is None or k["tenant_id"] != tenant["id"] or "email:inbound" not in k["scopes"]:
         raise HTTPException(401, "an API key with the email:inbound scope is required")
     tid = tenant["id"]
+    ratelimit.enforce(ratelimit.INBOUND, str(tid))
     raw = await request.body()
     msg = email_channel.parse_inbound(raw, str(tid))
     if not msg.content:
