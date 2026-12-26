@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cairn.api.deps import ALL_SCOPES, Principal, admin, audit, person_admin, viewer
 from cairn.channels import smtp
@@ -33,9 +33,11 @@ async def settings(p: Principal = Depends(viewer)):
 
 
 class TenantSettings(BaseModel):
+    # The plan is not here: it sets the price, so the operator changes it (cairn tenant plan).
+    model_config = ConfigDict(extra="forbid")
+
     retention_days: int | None = Field(default=None, ge=7, le=3650)
     monthly_cap_usd: Decimal | None = Field(default=None, ge=0, le=10_000_000, decimal_places=2)  # null: no cap
-    plan: str | None = Field(default=None, pattern="^(pilot|growth|scale)$")
     # Which details identify a customer, strongest first (cairn.channels.identity).
     identity_keys: list[Literal[IDENTITY_KEYS]] | None = None
 
@@ -53,8 +55,6 @@ async def settings_patch(body: TenantSettings, p: Principal = Depends(admin)):
     if "monthly_cap_usd" in body.model_fields_set:
         changes["monthly_cap_usd"] = body.monthly_cap_usd
     async with tenant_tx(p.tenant_id) as conn:
-        if "plan" in changes:
-            await conn.execute("update tenants set plan=%s where id=%s", (changes.pop("plan"), p.tenant_id))
         if changes:
             await conn.execute("update tenants set settings = settings || %s where id=%s", (Jsonb(changes), p.tenant_id))
         await audit(conn, p, "settings.update", "tenant", body.model_dump(exclude_unset=True))

@@ -154,3 +154,10 @@ async def test_a_person_in_another_company_cannot_be_changed(client, globex):
     uid, _ = await new_user(globex, "viewer")
     assert (await client.patch(f"/api/users/{uid}", json={"role": "admin"})).status_code == 404
     assert (await client.delete(f"/api/users/{uid}")).status_code == 404
+
+
+async def test_a_company_cannot_change_its_own_plan(client, acme):
+    """The plan sets what a resolution costs; only the operator changes it (cairn tenant plan)."""
+    r = await client.patch("/api/settings", json={"plan": "scale"})
+    assert r.status_code == 422, r.text
+    assert (await one(acme, "select plan from tenants where id=%s", (acme,)))["plan"] == "growth"
